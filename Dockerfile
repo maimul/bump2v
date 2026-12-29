@@ -5,7 +5,7 @@
 
 # A floating tag, so every release is built on the latest Python and Alpine patches.
 # Each published version's image is built once and never rebuilt.
-FROM python:3.14-alpine
+FROM python:3.15-alpine
 
 LABEL org.opencontainers.image.source="https://github.com/maimul/bump2v" \
       org.opencontainers.image.description="Version every file, commit, tag and push in one command" \
