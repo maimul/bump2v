@@ -65,7 +65,7 @@ bump2v plan auto --json    # the same as JSON, for scripts and AI agents
 bump2v patch --dry-run     # the older form; also changes nothing (--verbose shows each file)
 ```
 
-`plan` also makes a test push (`git push --dry-run`, which changes nothing on the remote) and warns when this identity may not push or the remote branch has commits this checkout doesn't (`push.preflight` in the JSON). Branch protection rules are checked only by a real push, so they don't show here.
+`plan` also makes a test push (`git push --dry-run`, which changes nothing on the remote) and warns when this identity may not push or the remote branch has commits this checkout doesn't (`push.preflight` in the JSON). Branch protection rules are checked only by a real push, so they don't show here. With `--no-push` (or `push = False`) there is no test push.
 
 bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` or `commit = False` there is nothing new, so nothing is pushed.
 
@@ -351,7 +351,7 @@ Output is plain text (no emoji) when it isn't going to a terminal, or when `NO_C
 | 1 | Other error |
 | 2 | Bad arguments or config |
 | 3 | Working tree has uncommitted changes |
-| 4 | A configured file doesn't contain the current version |
+| 4 | A configured file doesn't contain the current version, there is no current version, or (`check`) a tag on this branch is newer |
 | 5 | The new tag already exists |
 | 6 | Push failed (or HEAD is detached); the commit and tag are local |
 | 7 | Nothing to release |

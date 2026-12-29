@@ -148,9 +148,9 @@ at push time. Each host has its own way to let a release job through; see
 [GitHub Actions](ci/github-actions.md#protected-branches), [GitLab](ci/gitlab.md#let-the-job-push)
 and [Bitbucket](ci/other.md#bitbucket-pipelines).
 
-`bump2v plan` makes a test push (`git push --dry-run`, which changes nothing on the remote) and
-warns when this identity may not push, or when the remote branch has commits this checkout
-doesn't. The host's branch rules are checked only at a real push, so the test push can't see them.
+`bump2v plan` makes a test push (`git push --dry-run` of the same push the release makes, which
+changes nothing on the remote) and warns when this identity may not push, the branch has no
+upstream, or the remote branch has commits this checkout doesn't. The host's branch rules are checked only at a real push, so the test push can't see them.
 
 ## Check before you release
 
@@ -161,5 +161,6 @@ bump2v check
 `check` fails with exit code 4 when a file has drifted from `current_version`, or when a tag on
 this branch is newer than `current_version` (the config fell behind a release, so the next bump
 could collide with a tag that exists). Tags on other branches don't count, so a maintenance
-branch at 1.5.3 is fine while `main` is tagged `v2.0.0`. bump2v's
+branch at 1.5.3 is fine while `main` is tagged `v2.0.0`. A newer tag on no branch at all, which is
+what a release whose push failed leaves behind, gets a warning when the next bump would stop on it. bump2v's
 [pre-commit hook](https://github.com/maimul/bump2v#pre-commit-hook) runs it on every commit.

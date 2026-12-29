@@ -55,7 +55,9 @@ Each is small, and each has an upstream issue to cite when it is fixed.
 
 Status: B1, B2 and B4–B7 are fixed in 1.11.4 (T-034), each with a test that fails on 1.11.3.
 B3 and B8 are fixed in 1.12.0 (T-035), along with a built-in Keep a Changelog target, the push
-preflight in `plan` and the recipes page.
+preflight in `plan` and the recipes page. For B8, `check` fails when a newer tag is on the branch,
+and warns when a newer tag on no branch (the orphan a failed push leaves) would stop a bump with
+exit 5; JSON lists every such orphan.
 
 ### Cited Findings
 - **B1. A version inside a longer version is replaced.** [#71](https://github.com/c4urself/bump2version/issues/71)
