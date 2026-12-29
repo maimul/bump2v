@@ -3,7 +3,7 @@ bump2v
 
 **One command to version any repo:** every file that holds the version, the commit, the tag and the push. It works the same on your laptop, in any CI and for AI coding agents, and it has no dependencies beyond Python and git.
 
-Coming from `bump2version <https://github.com/c4urself/bump2version>`_? bump2v started as its fork and reads the same ``.bumpversion.cfg``, so it is a drop-in upgrade: see the `migration guide <https://maimul.github.io/bump2v/migrate/>`_.
+Coming from `bump2version <https://github.com/c4urself/bump2version>`_? bump2v started as its fork and reads your existing ``.bumpversion.cfg`` unchanged; the main difference is that it also pushes. See the `migration guide <https://maimul.github.io/bump2v/migrate/>`_.
 
 .. code-block:: zsh
 

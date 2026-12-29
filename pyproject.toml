@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bump2v"
 version = "1.11.1"
-description = "One command to version any repo: every version file, the commit, the tag and the push. Works in any CI and for AI agents; a drop-in upgrade for bump2version."
+description = "One command to version any repo: every version file, the commit, the tag and the push. Works in any CI and for AI agents, and reads your existing .bumpversion.cfg."
 readme = "README.rst"
 license = {file = "LICENSE"}
 requires-python = ">=3.11"
