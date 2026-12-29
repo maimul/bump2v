@@ -11,8 +11,7 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
-- T-035 2026-12-29 started. Minor: B3 `#` lines in multi-line replace (#235) with a Keep a Changelog target, B8 `check` fails when the newest tag is ahead, a push preflight in `plan` (protected branch, remote ahead), recipe pages (prereleases, CalVer, PEP 440, dates, print the next version, protected branches per host).
-- T-034 2026-12-29 started. Patch: fix the upstream bugs verified in research 06: B1 version inside a longer one (#71), B2 INI config rewrite loses comments (#185), B4 unknown part (#195), B5 rejected commit leaves a half bump (#124), B6 subdirectory (#225), B7 bare `--new-version` (#22).
+- (none)
 
 ## Next
 - T-013 Roadmap Phase 2: structured JSON/TOML/YAML/XML edits, presets, schemes and build counters, prereleases and environment-suffixed versions (`{version}-dev.{run}`, OCI-safe), tag-only targets, monorepo, hooks.
@@ -32,6 +31,6 @@ None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Done
 The last three; older items are in [TRACKER-ARCHIVE.md](TRACKER-ARCHIVE.md).
+- T-035 2026-12-29 1.12.0 on PyPI (all nine publish jobs green, image 1.12.0/1.12/1/latest, v1 at 1.12.0): B3 multi-line search/replace keep `#` lines and indentation; `changelog = keepachangelog` (release heading + compare links, `init` detects it); B8 `check` fails on a newer tag on the branch and warns about orphan tags that would block a bump; `plan` test-pushes the real push; [recipes page](website/recipes.md); --json format 1.2. The publish gate's macOS tests briefly ran on macos-26-intel after two 1.11.4 attempts got no arm64 runner; back on macos-latest (GitHub's standard arm64 label; Intel runners end Aug 2027) at the owner's call. All 15 team pilot configs parse and match the same as before. sync: —
+- T-034 2026-12-29 Shipped in 1.12.0. Tag v1.11.4 exists but never reached PyPI (no macOS arm64 runner twice; the re-run was cancelled, since a late 1.11.4 Release would take GitHub's Latest badge), like 1.9.1: B1 version inside a longer one, B2 config keeps comments (one-line edit; the 1.12.0 version commit changed one line), B4 unknown part exits 2, B5 rejected commit puts files and index back, B6 runs from a subfolder, B7 `--new-version` without a part. Each has a test that fails on 1.11.3. sync: —
 - T-036 2026-12-29 1.11.3 on PyPI: the description renders again (38 headings, 5 tables, 30 code blocks). PyPI shows .rst as plain text since 2026-12-07 (pypi/warehouse#21101), so README.md is now the PyPI description and README.rst is gone; all publish jobs green, image included. sync: —
-- T-033 2026-12-29 Research 06: every bump2version, bumpversion and bump-my-version issue checked against bump2v (about 20 already fixed, 8 bugs reproduced, features ranked) plus DevOps pain points: [docs/research/06-user-pain-points.md](docs/research/06-user-pain-points.md). sync: —
-- T-032 2026-12-29 1.11.2 on PyPI: tagline leads with what bump2v does, not "CLI wrapper" (READMEs, PyPI summary, CLAUDE.md, GitHub repo description); all publish jobs green. sync: —
