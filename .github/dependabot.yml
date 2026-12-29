@@ -1,0 +1,22 @@
+# Keeps the pinned GitHub Actions (full commit SHAs) and the container's base image
+# current. bump2v itself has no runtime dependencies, so there is no pip ecosystem here.
+# Updates arrive as one grouped pull request a week per ecosystem; CI must pass on it.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci

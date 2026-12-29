@@ -30,11 +30,15 @@ zensical.toml           # The docs site config; pages in website/, built into si
 website/                # Docs site pages (guides per stack and CI); the reference stays in README
 .github/workflows/
   test.yml              # Tests on every push to main and every PR (Python 3.11–3.15, Linux/macOS/Windows),
+                        # coverage floor, package check (twine, no runtime deps, wheel smoke test),
                         # the pre-commit hook, and the image running the GitLab templates
+  lint.yml              # ruff (bump2v, tests) and actionlint (+ shellcheck) on every push and PR
   action.yml            # Runs the GitHub Action against a throwaway repo on all three OSes
   pypi-publish.yml      # On a version tag (v1.10.0): tests, PyPI, then the GitHub Release, the v1 tag
                         # and the container image
   docs.yml              # Builds the docs site (--strict) on PRs and main; deploys it to Pages from main
+.github/dependabot.yml  # Weekly grouped updates for the pinned actions and the Docker base image
+SECURITY.md             # How to report a vulnerability privately; how releases are protected
 tests/                  # pytest suite (see Tests below)
 docs/
   ROADMAP.md            # Where the project is going and why
@@ -162,6 +166,14 @@ Always pass `encoding="utf-8"` when code or tests read or write text (`open`, `r
 `write_text`, `subprocess(..., text=True)`): Windows otherwise uses the console codepage and
 breaks on `→`. CI's "Explicit text encodings" job fails on any default-encoding access; run it
 locally with `python -X warn_default_encoding -m pytest -q -W error::EncodingWarning`.
+
+CI also lints (`ruff check bump2v tests`, `actionlint`; both installed locally), keeps test
+coverage at or above the floor in `test.yml` (85%; raise it as coverage grows, never lower it to
+get a change through), and checks the package PyPI will get. Workflow rules:
+- Pin every action to a full commit SHA with its version as a comment
+  (`uses: actions/checkout@<sha>  # v6.1.0`); Dependabot proposes updates. Never use a bare tag.
+- `persist-credentials: false` on every checkout, except a job that pushes with `GITHUB_TOKEN`.
+- `timeout-minutes` on every job, and the least `permissions` each job needs.
 
 Integration tests that commit, tag and push use a throwaway repo and a bare remote under
 `tmp_path`, with `GIT_CONFIG_GLOBAL` pointed at an empty file (see the `repo` fixture in
