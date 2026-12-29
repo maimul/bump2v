@@ -11,9 +11,11 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
-- (none)
+- T-037 CI hardening, shipping as 1.12.1: ruff and actionlint (lint.yml), coverage floor 85% (suite at 87%), package check (twine --strict, no runtime deps, installed wheel bumps a repo), every action pinned to a commit SHA, no stored credentials, job timeouts, Dependabot, SECURITY.md. Repo settings on 2026-12-29 (owner's OK): secret scanning and push protection, Dependabot alerts and security updates, private vulnerability reporting, CodeQL default setup (Python, Actions), rulesets (main: no force-push or deletion; `v*.*.*` tags: no update or deletion), `pypi` environment deploys from `v*.*.*` tags only.
 
 ## Next
+- T-038 1.13.0 "CI and GitOps": read-only Action steps `maimul/bump2v/version` and `maimul/bump2v/check` (sub-actions), `show --github-output`, opt-in `check --compare-to <ref>` (version_behind, for branches that publish to one image tag line), Action input `github-release`, `bump2v --version`, a GitOps guide (Argo CD Image Updater, Kargo, Flux: one version, environment-suffixed image tags), README quickstart, comparison table and demo GIF.
+- T-039 Team adoption of 1.13: pin every pipeline (Action SHA or `==` for pip), the version step beside the hand-written read (shadow mode, staging then main), a `check` job on PRs, Releasing sections; owners decide the behaviour changes. Details stay in the private plan, not here.
 - T-013 Roadmap Phase 2: structured JSON/TOML/YAML/XML edits, presets, schemes and build counters, prereleases and environment-suffixed versions (`{version}-dev.{run}`, OCI-safe), tag-only targets, monorepo, hooks.
 - T-020 `check --unreleased` (refuse a version that is already published, for promotion to prod) and `check --branches dev,staging,main` (version drift across branches).
 - T-021 Decision: no stricter "HEAD is already a version commit" guard in 1.x. It would turn a green pipeline red when someone pushes a locally made version commit; the Action skips instead (bumped=false), and 2.0 can make it the default.
