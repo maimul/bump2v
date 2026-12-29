@@ -7,10 +7,10 @@ a release:
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/maimul/bump2v/v1.11.3/templates/release.yml
+  - remote: https://raw.githubusercontent.com/maimul/bump2v/v1.11.4/templates/release.yml
     inputs:
       branches: /^(development|main)$/
-  - remote: https://raw.githubusercontent.com/maimul/bump2v/v1.11.3/templates/check.yml
+  - remote: https://raw.githubusercontent.com/maimul/bump2v/v1.11.4/templates/check.yml
 
 stages: [test, release, build]
 
