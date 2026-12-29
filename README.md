@@ -65,6 +65,8 @@ bump2v plan auto --json    # the same as JSON, for scripts and AI agents
 bump2v patch --dry-run     # the older form; also changes nothing (--verbose shows each file)
 ```
 
+`plan` also makes a test push (`git push --dry-run`, which changes nothing on the remote) and warns when this identity may not push or the remote branch has commits this checkout doesn't (`push.preflight` in the JSON). Branch protection rules are checked only by a real push, so they don't show here.
+
 bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` or `commit = False` there is nothing new, so nothing is pushed.
 
 ---
@@ -76,9 +78,9 @@ bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` 
 | `bump2v <part>` | Bump, commit, tag and push. `<part>` is `major`, `minor`, `patch` or a part from your config |
 | `bump2v auto` | The same, with the part picked from your commit messages (see below) |
 | `bump2v release <part\|auto>` | The same as `bump2v <part>`, named explicitly |
-| `bump2v plan <part\|auto>` | Show what a bump would do. Changes nothing |
+| `bump2v plan <part\|auto>` | Show what a bump would do, and test that the push would go through. Changes nothing |
 | `bump2v show [field ...]` | Print `current_version`, `files`, `tag_name`, `next.major`, `next.minor`, `next.patch`, ... |
-| `bump2v check` | Fail with exit code 4 if a configured file doesn't contain `current_version` |
+| `bump2v check` | Fail with exit code 4 if a configured file doesn't contain `current_version`, or a tag on this branch is newer than it |
 | `bump2v init [--agents]` | Write `.bumpversion.cfg` for this project. `--agents` also adds release instructions for AI coding agents |
 
 Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`. For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
@@ -360,7 +362,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 
 ```json
 {
-  "format_version": "1.1",
+  "format_version": "1.2",
   "command": "plan",
   "ok": true,
   "current_version": "1.2.3",
@@ -404,6 +406,17 @@ replace_all = False
 
 ---
 
+### `changelog = keepachangelog` — Cut the release in CHANGELOG.md
+
+```ini
+[bumpversion:file:CHANGELOG.md]
+changelog = keepachangelog
+```
+
+For a changelog in the [Keep a Changelog](https://keepachangelog.com) format, a bump adds `## [1.3.0] - 2026-12-29` under `## [Unreleased]` and updates the compare links at the bottom (`[Unreleased]: …/compare/v1.3.0...HEAD`, plus a `[1.3.0]: …/compare/v1.2.3...v1.3.0` line). `search` and `replace` aren't used. Without an `## [Unreleased]` heading, the bump stops with exit code 4 before anything is written. `bump2v init` adds the section when it finds such a changelog. More in the [recipes](https://maimul.github.io/bump2v/recipes/).
+
+---
+
 ### `--tag-only` — Tag without bumping
 
 Tags the current HEAD using `current_version` from config, without bumping or committing. Useful when you need to commit a build artifact **between** the version bump commit and the release tag.
@@ -411,7 +424,7 @@ Tags the current HEAD using `current_version` from config, without bumping or co
 ```zsh
 bump2v patch --no-tag       # bump + commit, skip the tag
 # ... build artifact, git add artifact, git commit ...
-bumpversion --tag-only      # now tag HEAD with the bumped version
+bump2v --tag-only           # now tag HEAD with the bumped version
 ```
 
 Fixes [#256](https://github.com/c4urself/bump2version/issues/256).
@@ -495,6 +508,8 @@ replace = "version": "{new_version}"
 bump2v looks for its config in this order and uses the first it finds: `--config-file`, `$BUMP2V_CONFIG`, `.bumpversion.cfg`, `.bumpversion.toml`, `pyproject.toml` with a `[tool.bumpversion]` table, `setup.cfg`. With none of these in the current folder, it looks in the folders above, up to the repository root.
 
 A bump changes only the `current_version` line of the config, so comments, multi-line values and spacing stay as you wrote them (in `.bumpversion.cfg`, `setup.cfg` and TOML alike).
+
+In a multi-line `search` or `replace`, a line that starts with `#` or `;` is part of the value (a Markdown heading, say), not a comment, and indentation beyond the first line's is kept (for YAML).
 
 A search that starts or ends with a digit doesn't match inside a longer number: with `current_version = 1.2.3`, `11.2.3` and `1.2.34` are left alone, while a four-part `1.2.3.0` (an `AssemblyVersion`, say) still becomes `1.2.4.0`.
 

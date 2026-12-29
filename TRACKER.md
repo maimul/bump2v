@@ -11,10 +11,10 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
+- T-035 2026-12-29 started. Minor: B3 `#` lines in multi-line replace (#235) with a Keep a Changelog target, B8 `check` fails when the newest tag is ahead, a push preflight in `plan` (protected branch, remote ahead), recipe pages (prereleases, CalVer, PEP 440, dates, print the next version, protected branches per host).
 - T-034 2026-12-29 started. Patch: fix the upstream bugs verified in research 06: B1 version inside a longer one (#71), B2 INI config rewrite loses comments (#185), B4 unknown part (#195), B5 rejected commit leaves a half bump (#124), B6 subdirectory (#225), B7 bare `--new-version` (#22).
 
 ## Next
-- T-035 Minor: B3 `#` lines in multi-line replace (#235) with a Keep a Changelog target, B8 `check` fails when the newest tag is ahead, a push preflight in `plan` (protected branch, remote ahead), recipe pages (prereleases, CalVer, PEP 440, dates, print the next version, protected branches per host).
 - T-013 Roadmap Phase 2: structured JSON/TOML/YAML/XML edits, presets, schemes and build counters, prereleases and environment-suffixed versions (`{version}-dev.{run}`, OCI-safe), tag-only targets, monorepo, hooks.
 - T-020 `check --unreleased` (refuse a version that is already published, for promotion to prod) and `check --branches dev,staging,main` (version drift across branches).
 - T-021 Decision: no stricter "HEAD is already a version commit" guard in 1.x. It would turn a green pipeline red when someone pushes a locally made version commit; the Action skips instead (bumped=false), and 2.0 can make it the default.
