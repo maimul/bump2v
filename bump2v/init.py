@@ -177,9 +177,12 @@ _UNRELEASED = re.compile(r"^##[ \t]*\[?unreleased\]?[ \t]*$", re.IGNORECASE | re
 
 def detect_changelog(root="."):
     """CHANGELOG.md if it follows Keep a Changelog (has a `## [Unreleased]` heading), else None."""
+    # The name as it is on disk: on macOS and Windows "CHANGELOG.md" also opens
+    # changelog.md, and a config naming the wrong case then fails on Linux.
+    names = set(os.listdir(root))
     for name in ("CHANGELOG.md", "Changelog.md", "changelog.md"):
         path = os.path.join(root, name)
-        if os.path.isfile(path):
+        if name in names and os.path.isfile(path):
             try:
                 return name if _UNRELEASED.search(_read(path)) else None
             except (OSError, UnicodeDecodeError):

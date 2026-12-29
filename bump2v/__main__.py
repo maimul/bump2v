@@ -64,7 +64,7 @@ options:
   bump2v <part> --help lists every bumpversion option (--config-file,
   --allow-dirty, --no-commit, --no-tag, --new-version, ...)
 
-exit codes: 0 ok, 1 error, 2 usage, 3 dirty tree, 4 version not found in a file,
+exit codes: 0 ok, 1 error, 2 usage, 3 dirty tree, 4 version not found (or drift),
             5 tag exists, 6 push failed, 7 nothing to release
 """
 
@@ -540,9 +540,16 @@ def _payload(plan, part, auto, push_enabled, before=None, after=None, pushed=Fal
     }
 
 
+_UNREACHABLE = ("could not resolve host", "couldn't resolve host", "connection refused",
+                "connection timed out", "operation timed out", "network is unreachable",
+                "no route to host", "failed to connect", "connection reset")
+_REFUSED = ("permission", "denied", "403", "401", "authentication", "could not read username",
+            "terminal prompts disabled", "host key verification failed")
+
+
 def _push_preflight():
-    """Would a push from here go through? A `git push --dry-run` of HEAD to its branch:
-    the remote checks that this identity may push and that the branch hasn't moved on.
+    """Would the push go through? A dry run of the same `git push` bump2v makes: the
+    remote checks that this identity may push and that the branch hasn't moved on.
     Branch protection rules are checked only by a real push, so they can't show here.
 
     Returns {"ok", "code", "message"}; changes nothing (no hooks, no prompts).
@@ -551,34 +558,43 @@ def _push_preflight():
     if not branch:
         return {"ok": False, "code": "detached_head",
                 "message": "HEAD is detached, so there is no branch to push."}
-    remote = _git("config", f"branch.{branch}.remote").stdout.strip() or "origin"
-    merge = _git("config", f"branch.{branch}.merge").stdout.strip()
-    target = merge if merge.startswith("refs/heads/") else f"refs/heads/{branch}"
-    if _git("remote", "get-url", remote).returncode != 0:
-        return {"ok": False, "code": "no_remote",
-                "message": f"There is no remote {remote!r} to push {branch} to."}
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    if "GIT_SSH_COMMAND" not in env and not _git("config", "core.sshCommand").stdout.strip():
+    if not any(env.get(name) for name in ("GIT_SSH_COMMAND", "GIT_SSH")) \
+            and not _git("config", "core.sshCommand").stdout.strip():
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     try:
-        push = subprocess.run(
-            ["git", "push", "--dry-run", "--no-verify", "--porcelain", remote, f"HEAD:{target}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30)
+        push = subprocess.run(["git", "push", "--dry-run", "--no-verify", "--porcelain"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=env, timeout=30)
     except subprocess.TimeoutExpired:
         return {"ok": False, "code": "remote_unreachable",
-                "message": f"No answer from {remote} within 30 seconds."}
+                "message": "The remote didn't answer within 30 seconds, so the push wasn't tested."}
     if push.returncode == 0:
         return {"ok": True, "code": None, "message": None}
-    if "[rejected]" in push.stdout and ("fetch first" in push.stdout or "non-fast-forward" in push.stdout):
-        return {"ok": False, "code": "remote_ahead",
-                "message": f"{remote} has commits on {target.removeprefix('refs/heads/')} that "
-                           "this checkout doesn't, so the push would be rejected. Bump with "
-                           "--sync (or --retry 3 in CI) to start from the remote tip."}
     said = next((line.strip() for line in push.stderr.splitlines()
                  if line.strip() and not line.startswith("To ")), "no reason given")
-    return {"ok": False, "code": "push_refused",
-            "message": f"{remote} refused a test push ({said}). Check that this identity may "
-                       "push (in GitHub Actions: permissions: contents: write)."}
+    lowered = push.stderr.lower()
+    if "[rejected]" in push.stdout and ("fetch first" in push.stdout or "non-fast-forward" in push.stdout):
+        return {"ok": False, "code": "remote_ahead",
+                "message": f"The remote branch has commits that {branch} doesn't, so the push "
+                           "would be rejected. Bump with --sync (or --retry 3 in CI) to start "
+                           "from the remote tip."}
+    if "has no upstream branch" in lowered:
+        return {"ok": False, "code": "no_upstream",
+                "message": f"{branch} has no upstream branch, so the push would fail. Set one "
+                           f"(git branch --set-upstream-to origin/{branch}), or pass --no-push."}
+    if "no configured push destination" in lowered:
+        return {"ok": False, "code": "no_remote",
+                "message": "There is no remote to push to. Add one, or pass --no-push."}
+    if any(marker in lowered for marker in _REFUSED):
+        return {"ok": False, "code": "push_refused",
+                "message": f"The remote refused a test push ({said}). Check that this identity "
+                           "may push (in GitHub Actions: permissions: contents: write)."}
+    if any(marker in lowered for marker in _UNREACHABLE):
+        return {"ok": False, "code": "remote_unreachable",
+                "message": f"Couldn't reach the remote ({said}), so the push wasn't tested."}
+    return {"ok": False, "code": "push_check_failed",
+            "message": f"A test push failed ({said})."}
 
 
 def _warn_multiple_matches(plan, out):
@@ -888,34 +904,55 @@ def _version_key(version, order):
     return tuple(key)
 
 
-def _newer_tag(settings, version):
-    """The newest tag on this branch (reachable from HEAD) that tag_name made for a
-    version above current_version, as {"name", "version"}; None if there is none.
+def _newer_tags(settings, version):
+    """Tags that tag_name made for versions above current_version.
 
-    Tags elsewhere don't count: a maintenance branch at 1.5.3 while main is tagged
-    v2.0.0 is fine. Only a tag_name with {new_version} as its one placeholder is read.
+    Returns (ahead, orphans). ahead is the newest such tag on this branch (reachable
+    from HEAD), as {"name", "version"}, or None: the config fell behind a release.
+    orphans are the ones on no branch at all, local or remote, as a push that failed
+    after tagging leaves them; the next bump to that version stops on it. Newer tags on
+    other branches are neither: a maintenance branch at 1.5.3 is fine while main is
+    tagged v2.0.0. Only a tag_name with {new_version} as its one placeholder is read.
     """
     template = settings.defaults.get("tag_name", "v{new_version}")
-    if _PLACEHOLDER.findall(template) != ["{new_version}"]:
-        return None
-    prefix, suffix = template.split("{new_version}")
-    name_regex = re.compile(re.escape(prefix) + r"(?P<version>.+)" + re.escape(suffix))
-    tags = _git("tag", "--list", _template_glob(template), "--merged", "HEAD")
     order = list(settings.version_config.order())
     current = _version_key(version, order)
-    if tags.returncode != 0 or current is None:
-        return None
-    newest = None
-    for name in tags.stdout.split():
+    if _PLACEHOLDER.findall(template) != ["{new_version}"] or current is None:
+        return None, []
+    prefix, suffix = template.split("{new_version}")
+    name_regex = re.compile(re.escape(prefix) + r"(?P<version>.+)" + re.escape(suffix))
+    glob_pattern = _template_glob(template)
+    listed = _git("tag", "--list", glob_pattern)
+    if listed.returncode != 0:
+        return None, []
+    newer = {}
+    for name in listed.stdout.split():
         match = name_regex.fullmatch(name)
         # The whole name must be a version: the moving v1 tag or v1.2.4-beta under the
         # default parse don't count.
         if not match or not settings.version_config.parse_regex.fullmatch(match.group("version")):
             continue
         key = _version_key(settings.version_config.parse(match.group("version")), order)
-        if key is not None and key > current and (newest is None or key > newest[0]):
-            newest = (key, name, match.group("version"))
-    return {"name": newest[1], "version": newest[2]} if newest else None
+        if key is not None and key > current:
+            newer[name] = (key, match.group("version"))
+    if not newer:
+        return None, []
+
+    merged = set(_git("tag", "--list", glob_pattern, "--merged", "HEAD").stdout.split())
+    on_branch = [name for name in newer if name in merged]
+    ahead = None
+    if on_branch:
+        name = max(on_branch, key=lambda n: newer[n][0])
+        ahead = {"name": name, "version": newer[name][1]}
+
+    elsewhere = sorted((n for n in newer if n not in merged), key=lambda n: newer[n][0])
+    orphans = []
+    if elsewhere:
+        commits = _git("rev-parse", *[f"{n}^{{commit}}" for n in elsewhere]).stdout.split()
+        unreachable = set(_git("rev-list", *commits, "--not", "--branches", "--remotes").stdout.split())
+        orphans = [{"name": n, "version": newer[n][1]}
+                   for n, sha in zip(elsewhere, commits) if sha in unreachable]
+    return ahead, orphans
 
 
 def cmd_check(args, opts, out):
@@ -940,12 +977,24 @@ def cmd_check(args, opts, out):
 
     tag = None
     tag_ahead = None
+    orphan_tags = []
     if settings.defaults.get("tag") and Git.is_usable():
         name = _render_tag(settings, settings.known_args.current_version, version)
         if name:
             exists = _git("rev-parse", "-q", "--verify", "refs/tags/" + name).returncode == 0
             tag = {"name": name, "exists": exists}
-        tag_ahead = _newer_tag(settings, version)
+        tag_ahead, orphan_tags = _newer_tags(settings, version)
+        nxt = {}
+        order = list(settings.version_config.order())
+        for part in order:
+            try:
+                bumped = version.bump(part, order)
+                nxt[_render_tag(settings, settings.version_config.serialize(bumped, _base_context()),
+                                bumped)] = part
+            except Exception:  # a values part at its last value
+                continue
+        for orphan in orphan_tags:
+            orphan["blocks"] = nxt.get(orphan["name"])
 
     for entry in files:
         if entry["found"]:
@@ -958,6 +1007,13 @@ def cmd_check(args, opts, out):
             out.data(f"MISSING  {entry['path']}  ({entry.get('error', 'no ' + str(settings.known_args.current_version))})")
     if tag and not tag["exists"]:
         out.say(f"warning: tag {tag['name']} for the current version does not exist.")
+    # Only the ones in the way of a bump: a CI clone often has just one branch, so a
+    # tag from another branch can look like it's on none.
+    for orphan in (o for o in orphan_tags if o["blocks"]):
+        out.say(f"warning: tag {orphan['name']} is newer than current_version and on no branch "
+                f"this clone has, so `bump2v {orphan['blocks']}` would stop on it with exit "
+                f"code 5. A release whose push failed leaves such a tag; if that's what it is, "
+                f"delete it (git tag -d {orphan['name']}, and on the remote if it's there).")
 
     result = {
         "current_version": settings.known_args.current_version,
@@ -965,6 +1021,7 @@ def cmd_check(args, opts, out):
         "files": files,
         "tag": tag,
         "tag_ahead": tag_ahead,
+        "orphan_tags": orphan_tags,
     }
     missing = [e["path"] for e in files if not e["found"] and not e["ignored"]]
     if missing:

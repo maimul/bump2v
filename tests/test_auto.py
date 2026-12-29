@@ -730,7 +730,29 @@ class TestTagAhead:
         _git(work, "tag", "v2.0.0")
         _git(work, "checkout", "-q", "main")
         code, result = _json(monkeypatch, capsys, "check")
-        assert code == 0 and result["tag_ahead"] is None
+        assert code == 0 and result["tag_ahead"] is None and result["orphan_tags"] == []
+
+
+    def test_an_orphan_tag_is_reported(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        # A release whose push failed: the version commit was dropped, its tag stayed.
+        _git(work, "checkout", "-q", "--detach")
+        _commit(work, "x.txt", "Bump version: 1.0.0 → 1.0.1")
+        _git(work, "tag", "v1.0.1")
+        _git(work, "checkout", "-q", "main")
+        code, out, err = _cli(monkeypatch, capsys, "check")
+        assert code == 0 and "v1.0.1 is newer than current_version and on no branch" in err
+        assert "`bump2v patch` would stop on it with exit code 5" in err
+        _git(work, "tag", "-d", "v1.0.1")
+        _git(work, "checkout", "-q", "--detach")
+        _commit(work, "y.txt", "a tag nothing would collide with")
+        _git(work, "tag", "v1.0.5")
+        _git(work, "checkout", "-q", "main")
+        code, out, err = _cli(monkeypatch, capsys, "check")
+        assert code == 0 and "is newer than current_version" not in err  # in --json, not warned
+        code, result = _json(monkeypatch, capsys, "check")
+        assert result["orphan_tags"] == [{"name": "v1.0.5", "version": "1.0.5", "blocks": None}]
+        assert result["tag_ahead"] is None
 
 
 class TestPushPreflight:
@@ -750,7 +772,23 @@ class TestPushPreflight:
         work, _ = repo
         _git(work, "remote", "remove", "origin")
         code, result = _json(monkeypatch, capsys, "plan", "patch")
-        assert code == 0 and result["push"]["preflight"]["code"] == "no_remote"
+        assert code == 0 and result["push"]["preflight"]["code"] in ("no_remote", "no_upstream")
+
+    def test_plan_on_a_branch_without_upstream(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "config", "push.default", "simple")
+        _git(work, "checkout", "-q", "-b", "feature")
+        code, out, err = _cli(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and "(checked)" not in out and "no upstream branch" in err
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert result["push"]["preflight"]["code"] == "no_upstream"
+
+    def test_plan_with_an_unreachable_remote(self, repo, tmp_path, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and not result["push"]["preflight"]["ok"]
+        assert result["push"]["preflight"]["code"] != "remote_ahead"
 
     def test_no_preflight_when_push_is_off(self, repo, monkeypatch, capsys):
         code, result = _json(monkeypatch, capsys, "plan", "patch", "--no-push")
