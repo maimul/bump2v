@@ -38,5 +38,10 @@ To keep the old behaviour, set `push = False` in `[bumpversion]`, or run
 - Documented exit codes and one JSON object per run, for scripts and AI agents.
 - Fixes for long-standing bump2version issues: `sign_tags = False` works, `--ignore-missing-version`,
   `--extra-files`, `--tag-only`, and `replace_all = False` to bump only the first match.
+- Fixes for bump2version bugs that are still open there: the config keeps its comments and
+  formatting (only the `current_version` line changes), `1.2.3` no longer matches inside `11.2.3`
+  or `1.2.34`, `bump2v --new-version 2.0.0` works without a part, bump2v runs from a subfolder,
+  an unknown part stops before anything is written, and a version commit refused by a git hook
+  leaves the files as they were.
 
 Every option is in the [README](https://github.com/maimul/bump2v#advanced-flags).

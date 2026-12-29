@@ -83,6 +83,10 @@ bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` 
 
 Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`. For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
 
+To set an exact version, skip the part: `bump2v --new-version 2.0.0` (or `bump2v plan --new-version 2.0.0` to preview). An unknown part (`bump2v pach`) stops with exit code 2 and lists the parts your config has, before anything is written.
+
+You can run bump2v from any folder of the repository: from a subfolder it uses the nearest config above it (up to the repository root) and runs from that folder.
+
 If your config defines a part named `release`, `bump2v release` on its own still bumps that part; `bump2v release patch` is the command.
 
 ### `auto`: pick the bump from your commits
@@ -350,6 +354,8 @@ Output is plain text (no emoji) when it isn't going to a terminal, or when `NO_C
 | 6 | Push failed (or HEAD is detached); the commit and tag are local |
 | 7 | Nothing to release |
 
+Exit code 1 with the error code `commit_failed` means a git hook (pre-commit, commit-msg) or commit signing refused the version commit. bump2v has put the files and the git index back as they were, so fix what git reported and run it again. If the hook shouldn't run on version commits, set `commit_args = --no-verify`.
+
 With `--json`, stdout carries one object (abbreviated here) and messages stay on stderr:
 
 ```json
@@ -486,7 +492,11 @@ search = "version": "{current_version}"
 replace = "version": "{new_version}"
 ```
 
-bump2v looks for its config in this order and uses the first it finds: `--config-file`, `$BUMP2V_CONFIG`, `.bumpversion.cfg`, `.bumpversion.toml`, `pyproject.toml` with a `[tool.bumpversion]` table, `setup.cfg`.
+bump2v looks for its config in this order and uses the first it finds: `--config-file`, `$BUMP2V_CONFIG`, `.bumpversion.cfg`, `.bumpversion.toml`, `pyproject.toml` with a `[tool.bumpversion]` table, `setup.cfg`. With none of these in the current folder, it looks in the folders above, up to the repository root.
+
+A bump changes only the `current_version` line of the config, so comments, multi-line values and spacing stay as you wrote them (in `.bumpversion.cfg`, `setup.cfg` and TOML alike).
+
+A search that starts or ends with a digit doesn't match inside a longer number: with `current_version = 1.2.3`, `11.2.3` and `1.2.34` are left alone, while a four-part `1.2.3.0` (an `AssemblyVersion`, say) still becomes `1.2.4.0`.
 
 ### TOML config
 

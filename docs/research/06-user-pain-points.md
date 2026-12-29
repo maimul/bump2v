@@ -53,6 +53,9 @@ open because bump2version is unmaintained.
 Eight reported bugs reproduce in bump2v 1.11.2. Two of them silently write wrong content (B1, B2).
 Each is small, and each has an upstream issue to cite when it is fixed.
 
+Status: B1, B2 and B4–B7 are fixed in 1.11.4 (T-034), each with a test that fails on 1.11.3.
+B3 and B8 are next (T-035).
+
 ### Cited Findings
 - **B1. A version inside a longer version is replaced.** [#71](https://github.com/c4urself/bump2version/issues/71)
   r2 c10. With `current_version = 1.2.3` and the default search, `bump2v patch` turned
