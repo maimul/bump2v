@@ -39,8 +39,7 @@ tests/                  # pytest suite (see Tests below)
 docs/
   ROADMAP.md            # Where the project is going and why
   research/             # Research notes behind the roadmap (sourced, dated)
-README.md               # GitHub-facing docs (Markdown)
-README.rst              # PyPI-facing docs (reStructuredText — keep in sync with README.md)
+README.md               # The README on GitHub and the PyPI description (PyPI stopped rendering .rst in Dec 2026)
 TRACKER.md              # Working board: what is in progress, next, blocked, done
 AGENTS.md               # Pointer for Codex and other agents to this file and TRACKER.md
 ```
@@ -88,7 +87,7 @@ replace = __version__ = "{new_version}"
    git commit -m "fix: describe what you fixed"
    ```
 
-4. **Update README.md and README.rst** if any user-facing behaviour changed (new flag, new config option, bug fix that changes behaviour). Both files must stay in sync.
+4. **Update README.md** if any user-facing behaviour changed (new flag, new config option, bug fix that changes behaviour). It is also the PyPI description, so use only absolute links.
 
 5. **Run the tests** (`pytest --tb=short -q`) and preview the release. Since 1.6.2 a dry run
    writes, commits and pushes nothing:
@@ -128,7 +127,7 @@ replace = __version__ = "{new_version}"
 2. If it is a **boolean** config option, add it to the `boolvaluename` loop in `_load_configuration`
 3. If it is a **list** config option, add string→list splitting after that loop
 4. Wire the new flag into the relevant function(s) in `cli.py`
-5. Update `README.md` and `README.rst` with a usage example
+5. Update `README.md` with a usage example
 6. Commit, then `bump2v minor`
 
 ## When fixing a bug in bumpversion logic
@@ -187,7 +186,6 @@ When adding a new feature or fixing a bug, add a corresponding test:
 Before running `bump2v minor` or `bump2v major`:
 - [ ] `pytest --tb=short -q` passes
 - [ ] README.md updated with new flags or changed behaviour
-- [ ] README.rst updated to match README.md
 - [ ] Commit message is descriptive
 
 ## GitHub Actions — how PyPI publish works
@@ -207,8 +205,8 @@ moving `v1` tag. It:
 6. After the upload (job `image`): builds the image for amd64 and arm64 and pushes it to
    `ghcr.io/maimul/bump2v` as `X.Y.Z`, plus `X.Y`, `X` and `latest` when no newer version holds them.
 
-Each release also bumps the version pins in the GitLab templates (their default image), both
-READMEs and the docs site (`.bumpversion.cfg` lists them), so `bump2v check` covers them too.
+Each release also bumps the version pins in the GitLab templates (their default image), the
+README and the docs site (`.bumpversion.cfg` lists them), so `bump2v check` covers them too.
 
 The GitHub Marketplace listing is the owner's step in the web UI (2FA): edit the release, tick
 "Publish this Action to the GitHub Marketplace", pick the categories. A release made by the
@@ -225,4 +223,4 @@ If a publish fails, check the Actions tab on GitHub. Fix the issue, commit, then
 - Do not add Co-Authored-By to commit messages
 - Do not edit the version in `pyproject.toml` manually
 - Do not run `git push` manually before bumping — the version commit won't be included
-- Do not let `README.md` and `README.rst` get out of sync — both are read by users (GitHub vs PyPI)
+- Do not add a README.rst back: PyPI shows reStructuredText as plain text since 2026-12-07 (pypi/warehouse#21101); README.md is the PyPI description
