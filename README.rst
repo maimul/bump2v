@@ -1,7 +1,9 @@
 bump2v
 ======
 
-A CLI wrapper and native fork of `bump2version <https://github.com/c4urself/bump2version>`_ for automated semantic versioning. Bumps version numbers across files, commits, tags, and pushes -- all in one command.
+**One command to version any repo:** every file that holds the version, the commit, the tag and the push. It works the same on your laptop, in any CI and for AI coding agents, and it has no dependencies beyond Python and git.
+
+Coming from `bump2version <https://github.com/c4urself/bump2version>`_? bump2v started as its fork and reads the same ``.bumpversion.cfg``, so it is a drop-in upgrade: see the `migration guide <https://maimul.github.io/bump2v/migrate/>`_.
 
 .. code-block:: zsh
 

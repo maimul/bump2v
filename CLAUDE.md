@@ -2,7 +2,7 @@
 
 ## What this repo is
 
-`bump2v` is a PyPI package that wraps and extends bump2version. The bump2version source is **vendored** (copied) into `bump2v/bumpversion/` so we own all the code and can modify it freely. The `bump2v/__main__.py` is the CLI entry point that adds guards, dry-run preview, and git push on top of the core logic.
+`bump2v` versions any repo in one command (every version file, the commit, the tag, the push). It started as a fork of bump2version and has grown well past it, so don't describe it as a wrapper. The bump2version source is **vendored** (copied) into `bump2v/bumpversion/` so we own all the code and can modify it freely. The `bump2v/__main__.py` is the CLI entry point that adds guards, dry-run preview, and git push on top of the core logic.
 
 ## Repo structure
 
