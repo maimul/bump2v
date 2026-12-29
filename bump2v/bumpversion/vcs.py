@@ -32,11 +32,12 @@ class BaseVCS:
                 cls._COMMIT_COMMAND + [f.name] + extra_args, env=env
             )
         except subprocess.CalledProcessError as exc:
-            err_msg = "Failed to run {}: return code {}, output: {}".format(
-                exc.cmd, exc.returncode, exc.output
-            )
-            logger.exception(err_msg)
-            raise exc
+            # Show what git said (a hook's output goes to stderr on its own), not a
+            # traceback; the caller puts the files back and explains (#124).
+            output = (exc.output or b"").decode("utf-8", errors="replace").strip()
+            if output:
+                logger.error(output)
+            raise
         finally:
             os.unlink(f.name)
 
@@ -58,6 +59,14 @@ class BaseVCS:
 
     @classmethod
     def add_extra_path(cls, path):
+        pass
+
+    @classmethod
+    def snapshot_index(cls):
+        return None
+
+    @classmethod
+    def restore_index(cls, tree, paths):
         pass
 
 
@@ -140,6 +149,20 @@ class Git(BaseVCS):
     def add_extra_path(cls, path):
         """Stage a file that may be untracked or modified (used for --extra-files)."""
         subprocess.check_output(["git", "add", path])
+
+    @classmethod
+    def snapshot_index(cls):
+        """The index as a tree id, to put back if the version commit fails; None if
+        it can't be saved (unmerged paths)."""
+        result = subprocess.run(["git", "write-tree"], capture_output=True)
+        return result.stdout.decode().strip() if result.returncode == 0 else None
+
+    @classmethod
+    def restore_index(cls, tree, paths):
+        if tree:
+            subprocess.run(["git", "read-tree", tree], capture_output=True)
+        else:
+            subprocess.run(["git", "reset", "-q", "--", *paths], capture_output=True)
 
     @classmethod
     def tag(cls, sign, name, message):

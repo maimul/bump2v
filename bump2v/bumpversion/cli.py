@@ -6,6 +6,7 @@ import itertools
 import logging
 import os
 import re
+import subprocess
 import sys
 import tomllib
 import warnings
@@ -22,8 +23,11 @@ from .version_part import (
     ConfiguredVersionPartConfiguration,
 )
 from .exceptions import (
+    CommitFailedException,
     IncompleteVersionRepresentationException,
     MissingValueForSerializationException,
+    NoCurrentVersionException,
+    UsageException,
     VersionNotFoundException,
     WorkingDirectoryIsDirtyException,
 )
@@ -216,6 +220,8 @@ def _compute_plan(args, known_args, root_parser, positionals):
         )
     )
 
+    _check_part(positionals, s.remaining_argv, defaults, known_args.current_version,
+                current_version, version_config, config_file, config_file_exists)
     new_version = _assemble_new_version(
         context, current_version, defaults, known_args.current_version, positionals, version_config
     )
@@ -236,13 +242,20 @@ def _compute_plan(args, known_args, root_parser, positionals):
     config_text, config_change = _compute_config_update(
         config, config_file, config_newlines, config_file_exists, args.new_version,
     )
-    if config_change and config_file.endswith(".toml"):
-        # pyproject.toml is often both the config and a bumped file: apply both
-        # edits to one text instead of letting the second write undo the first.
+    if config_change:
+        # pyproject.toml or setup.cfg is often both the config and a bumped file:
+        # apply both edits to one text instead of letting the second write undo the first.
         for change in changes:
-            if os.path.normpath(change.path) == os.path.normpath(config_file):
+            if os.path.normpath(change.path) != os.path.normpath(config_file):
+                continue
+            if config_file.endswith(".toml"):
                 change.after = _toml_set_current_version(change.after, args.new_version, config_file)
                 config_change = None
+            else:
+                after = _ini_set_current_version(change.after, args.new_version, type(config))
+                if after is not None:
+                    change.after = after
+                    config_change = None
 
     return Plan(
         changes=changes,
@@ -261,6 +274,46 @@ def _compute_plan(args, known_args, root_parser, positionals):
         context=context,
         vcs=vcs,
     )
+
+
+def _gives_new_version(argv):
+    return any(arg == "--new-version" or arg.startswith("--new-version=") for arg in argv)
+
+
+def _check_part(positionals, argv, defaults, current_string, current_version, version_config,
+                config_file, config_file_exists):
+    """Fail early, with a reason, when the arguments can't make a new version.
+
+    Without this, an unknown part bumped nothing (1.0.0 → 1.0.0) and then crashed in
+    git commit (c4urself/bump2version#195), and a missing config ended in argparse's
+    "required: --new-version".
+    """
+    if current_version is None and current_string:
+        raise UsageException(
+            "unparsable_version",
+            "current_version {!r} doesn't match the parse pattern.".format(current_string),
+            hint="Fix current_version, or set parse (and serialize) for this version format.",
+        )
+    if current_version is None:
+        where = config_file if config_file_exists else "no config found"
+        raise NoCurrentVersionException(
+            "No current version to bump ({}): set current_version in the config, "
+            "or pass --current-version.".format(where)
+        )
+    if "new_version" in defaults or _gives_new_version(argv):
+        return  # the new version is given, so the part doesn't matter (#22)
+    parts = [part for part in version_config.order() if part in current_version]
+    if not positionals:
+        raise UsageException(
+            "missing_part", "Name the part to bump, or give the new version.",
+            hint="For example: bump2v patch, or bump2v --new-version 2.0.0. "
+                 "Parts: " + ", ".join(parts),
+        )
+    if positionals[0] not in parts:
+        raise UsageException(
+            "unknown_part", "Unknown part {!r}.".format(positionals[0]),
+            hint="Parts in this config: " + ", ".join(parts),
+        )
 
 
 def apply_plan(plan):
@@ -284,9 +337,26 @@ def apply_plan(plan):
         write_all(plan.changes + ([plan.config_change] if plan.config_change else []))
 
     if plan.vcs:
-        context = _commit_to_vcs(plan.files, plan.context, plan.config_file,
-                                 plan.config_file_exists, plan.vcs, args,
-                                 plan.current_version, plan.new_version)
+        committing = args.commit and not args.dry_run
+        index = plan.vcs.snapshot_index() if committing else None
+        try:
+            context = _commit_to_vcs(plan.files, plan.context, plan.config_file,
+                                     plan.config_file_exists, plan.vcs, args,
+                                     plan.current_version, plan.new_version)
+        except subprocess.CalledProcessError as e:
+            if not committing:
+                raise
+            # A hook or signing refused the commit: put the files and the index back,
+            # so the tree is as it was and the next run isn't refused as dirty (#124).
+            written = [c for c in plan.changes + [plan.config_change] if c and c.changed]
+            for change in written:
+                change.restore()
+            plan.vcs.restore_index(index, [c.path for c in written])
+            command = " ".join(str(part) for part in e.cmd[:2])  # "git commit", "git add"
+            raise CommitFailedException(
+                "{} failed (exit code {}), so there is no version commit. "
+                "The files are back at {}.".format(command, e.returncode, args.current_version)
+            ) from e
         _tag_in_vcs(plan.vcs, context, args)
 
 
@@ -512,6 +582,65 @@ def _toml_set_current_version(text, new_version, path):
     )
 
 
+_INI_SECTION = re.compile(r"\[(?P<header>.+)\]")
+_INI_CURRENT_VERSION = re.compile(r"(?P<key>current_version\s*[=:][ \t]*)(?P<value>.*?)(?P<end>[ \t]*)$")
+
+
+def _ini_options(text, parser_class):
+    parser = parser_class()
+    parser.optionxform = lambda option: option
+    parser.read_string(text)
+    return {
+        section: dict(parser.items(section, raw=True)) for section in parser.sections()
+    }
+
+
+def _ini_set_current_version(text, new_version, parser_class):
+    """Set current_version in [bumpversion], changing only that line (or adding it
+    after the section header). The rest of the file stays byte for byte: comments,
+    multi-line values, indentation (c4urself/bump2version#185).
+
+    Returns None when the file can't be edited that way; the caller then rewrites it.
+    """
+    lines = text.splitlines(keepends=True)
+    section = None
+    header = None
+    edited = None
+    for i, line in enumerate(lines):
+        content = line.rstrip("\r\n")
+        if not content[:1].isspace():
+            match = _INI_SECTION.match(content.strip())
+            if match:
+                section = match.group("header")
+                if section == "bumpversion" and header is None:
+                    header = i
+                continue
+        if section == "bumpversion":
+            match = _INI_CURRENT_VERSION.match(content)
+            if match:
+                lines[i] = (match.group("key") + new_version + match.group("end")
+                            + line[len(content):])
+                edited = "".join(lines)
+                break
+    if edited is None and header is not None:
+        newline = lines[header][len(lines[header].rstrip("\r\n")):] or "\n"
+        if not lines[header].endswith(("\n", "\r")):
+            lines[header] += newline
+        lines.insert(header + 1, "current_version = " + new_version + newline)
+        edited = "".join(lines)
+    if edited is None:
+        return None
+
+    # Only current_version may differ; anything else means the line edit misread
+    # the file, and the full rewrite is the safe choice.
+    try:
+        before, after = _ini_options(text, parser_class), _ini_options(edited, parser_class)
+    except Exception:
+        return None
+    before.setdefault("bumpversion", {})["current_version"] = new_version
+    return edited if before == after else None
+
+
 def _to_bool(value, option, section):
     try:
         return RawConfigParser.BOOLEAN_STATES[value.strip().lower()]
@@ -658,7 +787,7 @@ def _load_configuration(config_file, explicit_config, defaults):
 
 def _parse_arguments_phase_2(args, known_args, defaults, root_parser):
     parser2 = argparse.ArgumentParser(
-        prog="bumpversion", add_help=False, parents=[root_parser]
+        prog="bump2v", add_help=False, parents=[root_parser]
     )
     parser2.set_defaults(**defaults)
     parser2.add_argument(
@@ -739,7 +868,7 @@ def _assemble_new_version(
 
 def _parse_arguments_phase_3(remaining_argv, positionals, defaults, parser2):
     parser3 = argparse.ArgumentParser(
-        prog="bumpversion",
+        prog="bump2v",
         description=DESCRIPTION,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         conflict_handler="resolve",
@@ -866,7 +995,9 @@ def _parse_arguments_phase_3(remaining_argv, positionals, defaults, parser2):
     if "files" in defaults:
         assert defaults["files"] is not None
         file_names = defaults["files"].split(" ")
-    parser3.add_argument("part", help="Part of the version to be bumped.")
+    # Optional: --new-version alone sets the version (c4urself/bump2version#22).
+    # _check_part has already refused a missing part when there is no --new-version.
+    parser3.add_argument("part", nargs="?", help="Part of the version to be bumped.")
     parser3.add_argument(
         "files", metavar="file", nargs="*", help="Files to change", default=file_names
     )
@@ -956,6 +1087,13 @@ def _compute_config_update(config, config_file, config_newlines, config_file_exi
         before, had_bom = read_text_raw(config_file)
         after = _toml_set_current_version(before, new_version, config_file)
         return after, FileChange(config_file, before, after, had_bom)
+
+    if config_file_exists:
+        before, had_bom = read_text_raw(config_file)
+        after = _ini_set_current_version(before, new_version, type(config))
+        if after is not None:
+            return after, FileChange(config_file, before, after, had_bom)
+        logger.info("Could not change current_version in place; rewriting %s", config_file)
 
     had_option = config.has_option("bumpversion", "current_version")
     previous = config.get("bumpversion", "current_version", raw=True) if had_option else None

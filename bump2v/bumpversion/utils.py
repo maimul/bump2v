@@ -59,8 +59,19 @@ def write_text_raw(path, text, had_bom=False):
 
 
 def _search_regex(search):
-    """Match `search` literally, letting each newline in it match \\n, \\r\\n or \\r."""
-    return re.compile(r"(?:\r\n|\r|\n)".join(re.escape(part) for part in search.split("\n")))
+    """Match `search` literally, letting each newline in it match \\n, \\r\\n or \\r.
+
+    A search that starts or ends with a digit doesn't match inside a longer number
+    (c4urself/bump2version#71): 1.2.3 is not found in 11.2.3, 1.2.34 or 0.1.2.3. A dot
+    and digit after it are still allowed, so a four-part 1.2.3.0 (AssemblyVersion)
+    keeps matching 1.2.3.
+    """
+    pattern = r"(?:\r\n|\r|\n)".join(re.escape(part) for part in search.split("\n"))
+    if search[:1].isdigit():
+        pattern = r"(?<!\d)(?<!\d\.)" + pattern
+    if search[-1:].isdigit():
+        pattern += r"(?!\d)"
+    return re.compile(pattern)
 
 
 class FileChange:
@@ -171,30 +182,21 @@ class ConfiguredFile:
         if not search:
             return False
 
+        # The same regex as the replacement, so a file that passes this check is
+        # one the bump actually changes.
         text, _ = read_text_raw(self.path)
-        search_lines = search.splitlines()
-        lookbehind = []
-
-        for lineno, line in enumerate(_NEWLINE.sub("\n", text).splitlines()):
-            lookbehind.append(line)
-
-            if len(lookbehind) > len(search_lines):
-                lookbehind = lookbehind[1:]
-
-            if (
-                search_lines[0] in lookbehind[0]
-                and search_lines[-1] in lookbehind[-1]
-                and search_lines[1:-1] == lookbehind[1:-1]
-            ):
-                logger.info(
-                    "Found '%s' in %s at line %s: %s",
-                    search,
-                    self.path,
-                    lineno - (len(lookbehind) - 1),
-                    line.rstrip(),
-                )
-                return True
-        return False
+        match = _search_regex(search).search(text)
+        if not match:
+            return False
+        lineno = len(_NEWLINE.findall(text, 0, match.start()))
+        logger.info(
+            "Found '%s' in %s at line %s: %s",
+            search,
+            self.path,
+            lineno,
+            _NEWLINE.split(text)[lineno].rstrip(),
+        )
+        return True
 
     def compute_replacement(self, current_version, new_version, context, previous=None):
         """Work out this file's new content. Writes nothing; returns a FileChange.

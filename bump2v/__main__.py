@@ -11,9 +11,13 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 
 from bump2v.bumpversion import cli as core
 from bump2v.bumpversion.exceptions import (
+    CommitFailedException,
+    NoCurrentVersionException,
+    UsageException,
     VersionNotFoundException,
     WorkingDirectoryIsDirtyException,
 )
@@ -37,6 +41,7 @@ USAGE = """\
 usage: bump2v <part|auto> [options]          bump, commit, tag and push
        bump2v plan <part|auto> [options]     show what a bump would do; changes nothing
        bump2v release <part|auto> [options]  same as `bump2v <part>`, named explicitly
+       bump2v --new-version X.Y.Z [options]  set an exact version instead of bumping a part
        bump2v show [field ...]               print the current version and settings
        bump2v check                          check every configured file has the current version
        bump2v init [--agents]                write a config for this project; --agents also adds
@@ -326,6 +331,8 @@ def _select_command(args):
         positionals = [rest[i] for i in _positional_indexes(rest)]
         if positionals and (positionals[0] == "auto" or positionals[0] in _part_names(rest)):
             return "release", rest
+        if not positionals and core._gives_new_version(rest):
+            return "release", rest
     return "bump", args
 
 
@@ -356,6 +363,21 @@ def _core_call(function, *args):
         raise Failure(
             EXIT_VERSION_NOT_FOUND, "version_not_found", str(e),
             hint="Run `bump2v check` to see which files don't match current_version.",
+        ) from e
+    except UsageException as e:
+        raise Failure(EXIT_USAGE, e.code, e.message, hint=e.hint) from e
+    except NoCurrentVersionException as e:
+        raise Failure(
+            EXIT_VERSION_NOT_FOUND, "no_current_version", e.message,
+            hint="Run bump2v from the repository (it looks for the config here and in "
+                 "the folders above), or write one with `bump2v init`.",
+        ) from e
+    except CommitFailedException as e:
+        raise Failure(
+            EXIT_ERROR, "commit_failed", e.message,
+            hint="A git hook (pre-commit, commit-msg) or commit signing usually does this; "
+                 "git's message is above. Fix that and run bump2v again. If the hook "
+                 "shouldn't run on version commits, set commit_args = --no-verify.",
         ) from e
     except subprocess.CalledProcessError as e:
         raise Failure(
@@ -550,7 +572,8 @@ def cmd_plan(args, opts, out):
     payload = _payload(plan, _first_positional(args), auto, push)
     payload["dry_run"] = True
 
-    out.data(f"{payload['current_version']} → {payload['new_version']}  ({payload['part']})")
+    part = payload["part"] or "--new-version"
+    out.data(f"{payload['current_version']} → {payload['new_version']}  ({part})")
     for f in payload["files"]:
         note = f"{f['matches']} match" + ("es" if f["matches"] != 1 else "")
         out.data(f"  {f['path']:<40} {note}")
@@ -862,6 +885,64 @@ def cmd_check(args, opts, out):
     return result
 
 
+def _config_in(directory):
+    """The name of the config bump2v reads in `directory`, or None. A setup.cfg counts
+    only with a [bumpversion] section."""
+    for name in (".bumpversion.cfg", ".bumpversion.toml"):
+        if os.path.isfile(os.path.join(directory, name)):
+            return name
+    pyproject = os.path.join(directory, "pyproject.toml")
+    if os.path.isfile(pyproject):
+        try:
+            if core._toml_table(pyproject) is not None:
+                return "pyproject.toml"
+        except (tomllib.TOMLDecodeError, OSError):
+            pass
+    setup_cfg = os.path.join(directory, "setup.cfg")
+    if os.path.isfile(setup_cfg):
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read(setup_cfg, encoding="utf-8-sig")
+        except configparser.Error:
+            return None
+        if parser.has_section("bumpversion"):
+            return "setup.cfg"
+    return None
+
+
+def _enter_config_folder(args, out):
+    """Started in a subfolder: move to the nearest folder above it, up to the
+    repository root, that holds a config (c4urself/bump2version#225, #233). Paths in
+    a config are relative to its folder, and so are the git commands."""
+    if os.environ.get("BUMP2V_CONFIG") or any(
+            a == "--config-file" or a.startswith("--config-file=") for a in args):
+        return
+    here = os.path.realpath(os.getcwd())
+    if _config_in(here):
+        return
+    top = _git("rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.strip():
+        return
+    root = os.path.realpath(top.stdout.strip())
+    try:
+        if os.path.normcase(os.path.commonpath([here, root])) != os.path.normcase(root):
+            return
+    except ValueError:  # different drives on Windows
+        return
+    directory = here
+    while os.path.normcase(directory) != os.path.normcase(root):
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return
+        directory = parent
+        name = _config_in(directory)
+        if name:
+            os.chdir(directory)
+            out.say(f"Using {os.path.join(os.path.relpath(directory, here), name)}, "
+                    "running from its folder.")
+            return
+
+
 def _has_config():
     config_file = core._determine_config_file(None)
     if not os.path.exists(config_file):
@@ -950,6 +1031,8 @@ def main(argv=None):
 
     command, args = _select_command(args)
     try:
+        if command != "init":  # init writes a config here, for this folder's project
+            _enter_config_folder(args, out)
         payload = COMMANDS[command](args, opts, out)
     except Failure as failure:
         out.failure(command, failure)

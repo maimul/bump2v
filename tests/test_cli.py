@@ -129,8 +129,8 @@ class TestFileEdits:
         cfg = b"\xef\xbb\xbf[bumpversion]\r\ncurrent_version = 1.0.0\n\n[bumpversion:file:v.txt]\r\n"
         _bump(tmp_path, monkeypatch, cfg, {"v.txt": b"1.0.0\n"})
         written = (tmp_path / ".bumpversion.cfg").read_bytes()
-        assert b"current_version = 1.0.1" in written
-        assert b"\r" not in written
+        # Only the current_version line changes; the BOM and each line ending stay.
+        assert written == cfg.replace(b"1.0.0", b"1.0.1")
 
     def test_failed_write_restores_files_already_written(self, tmp_path, monkeypatch):
         cfg = CFG + b"\n[bumpversion:file:w.txt]\n"
@@ -263,3 +263,119 @@ class TestSameFileTwice:
         out = _bump(tmp_path, monkeypatch, cfg,
                     {"app.json": b'{"version": "1.0.0", "runtimeVersion": "1.0.0", "sdk": "1.0.0"}\n'})
         assert out["app.json"] == b'{"version": "1.0.1", "runtimeVersion": "1.0.1", "sdk": "1.0.0"}\n'
+
+
+# --- upstream bugs verified in docs/research/06 (B1, B2, B4, B7) ---
+
+from bump2v.bumpversion.exceptions import UsageException
+
+
+class TestVersionInsideALongerOne:
+    """B1, c4urself/bump2version#71: 1.0.0 is not a match inside 11.0.0 or 1.0.01."""
+
+    def test_longer_versions_are_left_alone(self, tmp_path, monkeypatch):
+        data = b"1.0.0\nlib 11.0.0\nother 1.0.01\nfour 0.1.0.0\n"
+        out = _bump(tmp_path, monkeypatch, CFG, {"v.txt": data})
+        assert out["v.txt"] == b"1.0.1\nlib 11.0.0\nother 1.0.01\nfour 0.1.0.0\n"
+
+    def test_a_four_part_form_still_matches(self, tmp_path, monkeypatch):
+        out = _bump(tmp_path, monkeypatch, CFG, {"v.txt": b'[assembly: AssemblyVersion("1.0.0.0")]\n'})
+        assert out["v.txt"] == b'[assembly: AssemblyVersion("1.0.1.0")]\n'
+
+    def test_a_custom_search_ending_in_the_version_is_bounded_too(self, tmp_path, monkeypatch):
+        cfg = CFG + b"search = version: {current_version}\nreplace = version: {new_version}\n"
+        out = _bump(tmp_path, monkeypatch, cfg, {"v.txt": b"version: 1.0.0\nversion: 1.0.00\n"})
+        assert out["v.txt"] == b"version: 1.0.1\nversion: 1.0.00\n"
+
+    def test_a_file_with_only_a_longer_version_is_not_found(self, tmp_path, monkeypatch):
+        with pytest.raises(VersionNotFoundException):
+            _bump(tmp_path, monkeypatch, CFG, {"v.txt": b"lib 11.0.0\n"})
+        assert (tmp_path / "v.txt").read_bytes() == b"lib 11.0.0\n"
+
+
+INI_WITH_EVERYTHING = (
+    b"# Release settings: keep this comment\n"
+    b"[bumpversion]\n"
+    b"current_version = 1.0.0\n"
+    b"; and this one\n"
+    b"commit = False\n"
+    b"serialize =\n"
+    b"    {major}.{minor}.{patch}\n"
+    b"    {major}.{minor}\n"
+    b"\n"
+    b"[bumpversion:file:v.txt]\n"
+    b"search =   version: {current_version}\n"
+    b"replace =   version: {new_version}\n"
+)
+
+
+class TestConfigLineEdit:
+    """B2, c4urself/bump2version#185: a bump changes only the current_version line."""
+
+    def test_comments_multiline_values_and_spacing_are_kept(self, tmp_path, monkeypatch):
+        _bump(tmp_path, monkeypatch, INI_WITH_EVERYTHING, {"v.txt": b"version: 1.0.0\n"})
+        written = (tmp_path / ".bumpversion.cfg").read_bytes()
+        assert written == INI_WITH_EVERYTHING.replace(b"current_version = 1.0.0",
+                                                      b"current_version = 1.0.1")
+
+    def test_delimiter_and_spacing_of_the_line_are_kept(self, tmp_path, monkeypatch):
+        cfg = CFG.replace(b"current_version = 1.0.0", b"current_version:1.0.0")
+        _bump(tmp_path, monkeypatch, cfg, {"v.txt": b"1.0.0\n"})
+        assert (tmp_path / ".bumpversion.cfg").read_bytes() == cfg.replace(b"1.0.0", b"1.0.1")
+
+    def test_a_missing_line_is_added_under_the_section(self, tmp_path, monkeypatch):
+        cfg = b"# top\n[bumpversion]\ncommit = False\n\n[bumpversion:file:v.txt]\n"
+        _bump(tmp_path, monkeypatch, cfg, {"v.txt": b"1.0.0\n"}, "--current-version", "1.0.0")
+        assert (tmp_path / ".bumpversion.cfg").read_bytes() == (
+            b"# top\n[bumpversion]\ncurrent_version = 1.0.1\ncommit = False\n\n"
+            b"[bumpversion:file:v.txt]\n")
+
+    def test_setup_cfg_as_config_and_bumped_file(self, tmp_path, monkeypatch):
+        setup_cfg = (
+            "[metadata]\nname = demo\nversion=1.0.0\n\n"
+            "[bumpversion]\ncurrent_version = 1.0.0\n\n"
+            "[bumpversion:file:setup.cfg]\nsearch = version={current_version}\n"
+            "replace = version={new_version}\n"
+        )
+        out = _run_core(tmp_path, monkeypatch, {"setup.cfg": setup_cfg}, "patch")
+        assert out["setup.cfg"] == setup_cfg.replace("1.0.0", "1.0.1")
+
+    def test_only_current_version_differs_or_the_edit_is_not_used(self):
+        text = "[bumpversion]\ncurrent_version = 1.0.0\n"
+        assert cli._ini_set_current_version(text, "1.0.1", cli.RawConfigParser) == \
+            "[bumpversion]\ncurrent_version = 1.0.1\n"
+        # A current_version line in another section is not the one to change.
+        other = "[other]\ncurrent_version = 9\n[bumpversion]\ncommit = False\n"
+        assert cli._ini_set_current_version(other, "1.0.1", cli.RawConfigParser) == \
+            "[other]\ncurrent_version = 9\n[bumpversion]\ncurrent_version = 1.0.1\ncommit = False\n"
+
+
+class TestPartArguments:
+    """B4 (#195) and B7 (#22): an unknown part fails early; --new-version needs no part."""
+
+    def test_unknown_part_is_refused_before_anything_is_written(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".bumpversion.cfg").write_bytes(CFG)
+        (tmp_path / "v.txt").write_bytes(b"1.0.0\n")
+        with pytest.raises(UsageException) as raised:
+            cli.main(["pach"])
+        assert raised.value.code == "unknown_part"
+        assert "major, minor, patch" in raised.value.hint
+        assert (tmp_path / "v.txt").read_bytes() == b"1.0.0\n"
+
+    def test_new_version_without_a_part(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".bumpversion.cfg").write_bytes(CFG)
+        (tmp_path / "v.txt").write_bytes(b"1.0.0\n")
+        cli.main(["--new-version", "2.0.0"])
+        assert (tmp_path / "v.txt").read_bytes() == b"2.0.0\n"
+        cli.main(["--new-version=2.1.0"])
+        assert (tmp_path / "v.txt").read_bytes() == b"2.1.0\n"
+
+    def test_no_part_and_no_new_version(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".bumpversion.cfg").write_bytes(CFG)
+        (tmp_path / "v.txt").write_bytes(b"1.0.0\n")
+        with pytest.raises(UsageException) as raised:
+            cli.main(["--dry-run"])
+        assert raised.value.code == "missing_part"

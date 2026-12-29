@@ -632,3 +632,81 @@ def test_show_fails_loudly_without_a_version(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("BUMP2V_CONFIG", raising=False)
     code, _, err = _cli(monkeypatch, capsys, "show", "current_version")
     assert code == 4 and "current_version is not set" in err
+
+
+# --- upstream bugs verified in docs/research/06 (B4-B7) through the CLI ---
+
+class TestUpstreamBugs:
+    def test_unknown_part_exits_2_and_changes_nothing(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        head = _git(work, "rev-parse", "HEAD")
+        for command in (("plan", "pach"), ("pach",)):
+            code, result = _json(monkeypatch, capsys, *command)
+            assert code == 2 and result["error"]["code"] == "unknown_part"
+            assert "major, minor, patch" in result["error"]["hint"]
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        assert _git(work, "rev-parse", "HEAD") == head
+
+    def test_rejected_commit_puts_everything_back(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        hook = work / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho 'hook says no' >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        head = _git(work, "rev-parse", "HEAD")
+        code, out, err = _cli(monkeypatch, capsys, "patch", "--json")
+        result = json.loads(out)
+        assert code == 1 and result["error"]["code"] == "commit_failed"
+        assert "commit_args = --no-verify" in result["error"]["hint"]
+        assert "Traceback" not in err
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        assert "current_version = 1.0.0" in (work / ".bumpversion.cfg").read_text(encoding="utf-8")
+        assert _git(work, "status", "--porcelain", "--untracked-files=no") == ""
+        assert _git(work, "rev-parse", "HEAD") == head and _git(work, "tag", "--list") == ""
+        hook.unlink()
+        code, result = _json(monkeypatch, capsys, "patch")  # not refused as dirty
+        assert code == 0 and result["new_version"] == "1.0.1"
+
+    def test_runs_from_a_subfolder(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        (work / "src" / "deep").mkdir(parents=True)
+        monkeypatch.chdir(work / "src" / "deep")
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
+        monkeypatch.chdir(work / "src" / "deep")  # main() moved to the root; start again below it
+        code, out, err = _cli(monkeypatch, capsys, "patch")
+        assert code == 0 and "Using" in err
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.1\n"
+        assert _git(remote, "tag", "--list") == "v1.0.1"
+
+    def test_a_subfolder_config_wins_over_the_root(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        package = work / "packages" / "app"
+        package.mkdir(parents=True)
+        (package / "VERSION").write_text("3.0.0\n", encoding="utf-8")
+        (package / ".bumpversion.cfg").write_text(
+            "[bumpversion]\ncurrent_version = 3.0.0\n\n[bumpversion:file:VERSION]\n", encoding="utf-8")
+        (package / "src").mkdir()
+        monkeypatch.chdir(package / "src")
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and result["new_version"] == "3.0.1"
+
+    def test_no_config_anywhere_says_so(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "rm", "-q", ".bumpversion.cfg")
+        _git(work, "commit", "-q", "-m", "no config")
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 4 and result["error"]["code"] == "no_current_version"
+
+    def test_new_version_without_a_part(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        code, out, _ = _cli(monkeypatch, capsys, "plan", "--new-version", "2.0.0")
+        assert code == 0 and out.startswith("1.0.0 → 2.0.0  (--new-version)")
+        code, result = _json(monkeypatch, capsys, "--new-version=2.0.0")
+        assert code == 0 and result["part"] is None and result["new_version"] == "2.0.0"
+        assert _git(remote, "tag", "--list") == "v2.0.0"
+        code, result = _json(monkeypatch, capsys, "release", "--new-version", "2.1.0")
+        assert code == 0 and result["command"] == "release" and result["part"] is None
+
+    def test_usage_errors_name_bump2v(self, repo, monkeypatch, capsys):
+        code, _, err = _cli(monkeypatch, capsys, "patch", "--no-such-flag")
+        assert code == 2 and "usage: bump2v" in err and "bumpversion:" not in err
