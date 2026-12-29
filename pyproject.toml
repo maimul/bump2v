@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bump2v"
-version = "1.11.2"
+version = "1.11.3"
 description = "One command to version any repo: every version file, the commit, the tag and the push. Works in any CI and for AI agents, and reads your existing .bumpversion.cfg."
 readme = "README.md"
 license = {file = "LICENSE"}

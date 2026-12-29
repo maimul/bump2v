@@ -38,7 +38,7 @@ and `user.email` in the job.
 ## Bitbucket Pipelines
 
 ```yaml
-image: ghcr.io/maimul/bump2v:1.11.2
+image: ghcr.io/maimul/bump2v:1.11.3
 
 pipelines:
   branches:
