@@ -112,3 +112,14 @@ class TestInitCommand:
         monkeypatch.chdir(tmp_path)
         code, result = _init(monkeypatch, capsys, "--force")
         assert code == 2
+
+
+def test_init_adds_a_keep_a_changelog_file(tmp_path, monkeypatch):
+    from bump2v import init as setup
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n", encoding="utf-8")
+    (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    assert setup.detect_changelog(str(tmp_path)) == "CHANGELOG.md"
+    config = setup.render_config("1.0.0", setup.detect(str(tmp_path)), "CHANGELOG.md")
+    assert "[bumpversion:file:CHANGELOG.md]\nchangelog = keepachangelog\n" in config
+    (tmp_path / "CHANGELOG.md").write_text("# Changes\n\n1.0.0: first\n", encoding="utf-8")
+    assert setup.detect_changelog(str(tmp_path)) is None

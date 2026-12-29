@@ -254,7 +254,7 @@ class TestPlan:
         work, _ = repo
         code, result = _json(monkeypatch, capsys, "plan", "minor")
         assert code == 0
-        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.1"
+        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.2"
         assert (result["current_version"], result["new_version"]) == ("1.0.0", "1.1.0")
         assert result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
         assert result["tag"]["name"] == "v1.1.0"
@@ -710,3 +710,48 @@ class TestUpstreamBugs:
     def test_usage_errors_name_bump2v(self, repo, monkeypatch, capsys):
         code, _, err = _cli(monkeypatch, capsys, "patch", "--no-such-flag")
         assert code == 2 and "usage: bump2v" in err and "bumpversion:" not in err
+
+
+# --- T-035: check fails when a newer tag is on the branch (B8); plan's push preflight ---
+
+class TestTagAhead:
+    def test_a_newer_tag_on_the_branch_fails_check(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1")       # a moving major tag isn't a version
+        _git(work, "tag", "v1.2.0")   # but this is, and it's ahead of 1.0.0
+        code, result = _json(monkeypatch, capsys, "check")
+        assert code == 4 and result["error"]["code"] == "tag_ahead"
+        assert result["tag_ahead"] == {"name": "v1.2.0", "version": "1.2.0"}
+
+    def test_a_newer_tag_on_another_branch_is_fine(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "checkout", "-q", "-b", "next")
+        _commit(work, "n.txt", "feat: next")
+        _git(work, "tag", "v2.0.0")
+        _git(work, "checkout", "-q", "main")
+        code, result = _json(monkeypatch, capsys, "check")
+        assert code == 0 and result["tag_ahead"] is None
+
+
+class TestPushPreflight:
+    def test_plan_checks_the_push(self, repo, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and result["push"]["preflight"] == {"ok": True, "code": None, "message": None}
+
+    def test_plan_warns_when_the_remote_moved_on(self, repo, tmp_path, monkeypatch, capsys):
+        work, remote = repo
+        _push_from_other_clone(tmp_path, remote, "someone else's change")
+        code, out, err = _cli(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and "warning: push:" in err and "--sync" in err
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert result["push"]["preflight"]["code"] == "remote_ahead"
+
+    def test_plan_without_a_remote(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "remote", "remove", "origin")
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and result["push"]["preflight"]["code"] == "no_remote"
+
+    def test_no_preflight_when_push_is_off(self, repo, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "plan", "patch", "--no-push")
+        assert result["push"]["preflight"] is None

@@ -540,6 +540,47 @@ def _payload(plan, part, auto, push_enabled, before=None, after=None, pushed=Fal
     }
 
 
+def _push_preflight():
+    """Would a push from here go through? A `git push --dry-run` of HEAD to its branch:
+    the remote checks that this identity may push and that the branch hasn't moved on.
+    Branch protection rules are checked only by a real push, so they can't show here.
+
+    Returns {"ok", "code", "message"}; changes nothing (no hooks, no prompts).
+    """
+    branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if not branch:
+        return {"ok": False, "code": "detached_head",
+                "message": "HEAD is detached, so there is no branch to push."}
+    remote = _git("config", f"branch.{branch}.remote").stdout.strip() or "origin"
+    merge = _git("config", f"branch.{branch}.merge").stdout.strip()
+    target = merge if merge.startswith("refs/heads/") else f"refs/heads/{branch}"
+    if _git("remote", "get-url", remote).returncode != 0:
+        return {"ok": False, "code": "no_remote",
+                "message": f"There is no remote {remote!r} to push {branch} to."}
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if "GIT_SSH_COMMAND" not in env and not _git("config", "core.sshCommand").stdout.strip():
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+    try:
+        push = subprocess.run(
+            ["git", "push", "--dry-run", "--no-verify", "--porcelain", remote, f"HEAD:{target}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "code": "remote_unreachable",
+                "message": f"No answer from {remote} within 30 seconds."}
+    if push.returncode == 0:
+        return {"ok": True, "code": None, "message": None}
+    if "[rejected]" in push.stdout and ("fetch first" in push.stdout or "non-fast-forward" in push.stdout):
+        return {"ok": False, "code": "remote_ahead",
+                "message": f"{remote} has commits on {target.removeprefix('refs/heads/')} that "
+                           "this checkout doesn't, so the push would be rejected. Bump with "
+                           "--sync (or --retry 3 in CI) to start from the remote tip."}
+    said = next((line.strip() for line in push.stderr.splitlines()
+                 if line.strip() and not line.startswith("To ")), "no reason given")
+    return {"ok": False, "code": "push_refused",
+            "message": f"{remote} refused a test push ({said}). Check that this identity may "
+                       "push (in GitHub Actions: permissions: contents: write)."}
+
+
 def _warn_multiple_matches(plan, out):
     for change in plan.changes:
         if change.matches > 1:
@@ -580,9 +621,16 @@ def cmd_plan(args, opts, out):
     if payload["config_file"]:
         out.data(f"  {payload['config_file']:<40} current_version")
     commit, tag = payload["commit"], payload["tag"]
+    preflight = None
+    if push and commit["enabled"] and plan.vcs is Git:
+        preflight = _push_preflight()
+    payload["push"]["preflight"] = preflight
     out.data(f"commit: {commit['message'] if commit['enabled'] else 'no'}")
     out.data(f"tag:    {tag['name'] if tag['enabled'] else 'no'}")
-    out.data(f"push:   {'yes' if push and commit['enabled'] else 'no'}")
+    out.data(f"push:   {'yes' if push and commit['enabled'] else 'no'}"
+             + (" (checked)" if preflight and preflight["ok"] else ""))
+    if preflight and not preflight["ok"]:
+        out.say(f"warning: push: {preflight['message']}")
     _warn_multiple_matches(plan, out)
     return payload
 
@@ -819,6 +867,57 @@ def cmd_show(args, opts, out):
     return info
 
 
+def _version_key(version, order):
+    """A sortable key for a parsed version: numeric parts as numbers, values parts by
+    their place in `values` (dev < rc < final). None if a part can't be compared."""
+    key = []
+    for part in order:
+        if part not in version:
+            continue
+        value = version[part].value
+        values = getattr(version[part].config.function, "_values", None)
+        if values is not None:
+            if value not in values:
+                return None
+            key.append(values.index(value))
+        else:
+            digits = re.search(r"\d+", value or "")
+            if not digits:
+                return None
+            key.append(int(digits.group()))
+    return tuple(key)
+
+
+def _newer_tag(settings, version):
+    """The newest tag on this branch (reachable from HEAD) that tag_name made for a
+    version above current_version, as {"name", "version"}; None if there is none.
+
+    Tags elsewhere don't count: a maintenance branch at 1.5.3 while main is tagged
+    v2.0.0 is fine. Only a tag_name with {new_version} as its one placeholder is read.
+    """
+    template = settings.defaults.get("tag_name", "v{new_version}")
+    if _PLACEHOLDER.findall(template) != ["{new_version}"]:
+        return None
+    prefix, suffix = template.split("{new_version}")
+    name_regex = re.compile(re.escape(prefix) + r"(?P<version>.+)" + re.escape(suffix))
+    tags = _git("tag", "--list", _template_glob(template), "--merged", "HEAD")
+    order = list(settings.version_config.order())
+    current = _version_key(version, order)
+    if tags.returncode != 0 or current is None:
+        return None
+    newest = None
+    for name in tags.stdout.split():
+        match = name_regex.fullmatch(name)
+        # The whole name must be a version: the moving v1 tag or v1.2.4-beta under the
+        # default parse don't count.
+        if not match or not settings.version_config.parse_regex.fullmatch(match.group("version")):
+            continue
+        key = _version_key(settings.version_config.parse(match.group("version")), order)
+        if key is not None and key > current and (newest is None or key > newest[0]):
+            newest = (key, name, match.group("version"))
+    return {"name": newest[1], "version": newest[2]} if newest else None
+
+
 def cmd_check(args, opts, out):
     settings = _settings(args)
     version = settings.current_version
@@ -835,22 +934,18 @@ def cmd_check(args, opts, out):
         if not os.path.exists(f.path):
             entry["error"] = "file not found"
         else:
-            context = _base_context()
-            context["current_version"] = f._versionconfig.serialize(version, context)
-            search = f._versionconfig.search.format(**context)
-            entry["matches"] = f.count_matches(search)
-            entry["found"] = entry["matches"] > 0 or (
-                f._versionconfig.search == "{current_version}" and f.contains(version.original)
-            )
+            entry["matches"], entry["found"] = f.find_version(version, _base_context())
         entry["ignored"] = not entry["found"] and ignore_missing and "error" not in entry
         files.append(entry)
 
     tag = None
+    tag_ahead = None
     if settings.defaults.get("tag") and Git.is_usable():
         name = _render_tag(settings, settings.known_args.current_version, version)
         if name:
             exists = _git("rev-parse", "-q", "--verify", "refs/tags/" + name).returncode == 0
             tag = {"name": name, "exists": exists}
+        tag_ahead = _newer_tag(settings, version)
 
     for entry in files:
         if entry["found"]:
@@ -869,6 +964,7 @@ def cmd_check(args, opts, out):
         "config_file": settings.config_file if settings.config_file_exists else None,
         "files": files,
         "tag": tag,
+        "tag_ahead": tag_ahead,
     }
     missing = [e["path"] for e in files if not e["found"] and not e["ignored"]]
     if missing:
@@ -880,6 +976,16 @@ def cmd_check(args, opts, out):
             ),
             hint="Someone edited a version by hand, or current_version is out of date. "
                  "Put the files back in line with current_version (or fix it), then bump.",
+            details=result,
+        )
+    if tag_ahead:
+        current = settings.known_args.current_version
+        raise Failure(
+            EXIT_VERSION_NOT_FOUND, "tag_ahead",
+            f"Tag {tag_ahead['name']} on this branch is newer than current_version {current}.",
+            hint=f"current_version is behind the last release, so the next bump can collide "
+                 f"with a tag that exists. Set current_version and the files to "
+                 f"{tag_ahead['version']}, or delete the tag if it was made by mistake.",
             details=result,
         )
     return result
@@ -964,7 +1070,7 @@ def cmd_init(args, opts, out):
                       hint="Usage: bump2v init [--agents]")
 
     result = {"config_file": None, "created": False, "current_version": None,
-              "files": [], "skipped": [], "agents": None}
+              "files": [], "skipped": [], "changelog": None, "agents": None}
     existing = _has_config()
     if existing:
         out.say(f"{existing} already exists; leaving it as it is.")
@@ -983,13 +1089,16 @@ def cmd_init(args, opts, out):
                 hint="Write .bumpversion.cfg by hand; see 'Setup by project type' in the README.",
                 details=result,
             )
+        changelog = setup.detect_changelog()
         with open(".bumpversion.cfg", "w", encoding="utf-8") as f:
-            f.write(setup.render_config(version, used))
+            f.write(setup.render_config(version, used, changelog))
         result.update(config_file=".bumpversion.cfg", created=True, current_version=version,
-                      files=[s.as_dict() for s in used])
+                      files=[s.as_dict() for s in used], changelog=changelog)
         out.data(f"Wrote .bumpversion.cfg for version {version}:")
         for s in used:
             out.data(f"  {s.path:<30} {s.search}")
+        if changelog:
+            out.data(f"  {changelog:<30} Keep a Changelog: a release heading and compare links")
         for s in result["skipped"]:
             out.say(f"skipped {s['path']}: {s['note']}")
         if not setup.SEMVER.match(version):

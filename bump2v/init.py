@@ -172,7 +172,22 @@ def choose(sources):
     return version, used, skipped
 
 
-def render_config(version, sources):
+_UNRELEASED = re.compile(r"^##[ \t]*\[?unreleased\]?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+
+def detect_changelog(root="."):
+    """CHANGELOG.md if it follows Keep a Changelog (has a `## [Unreleased]` heading), else None."""
+    for name in ("CHANGELOG.md", "Changelog.md", "changelog.md"):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            try:
+                return name if _UNRELEASED.search(_read(path)) else None
+            except (OSError, UnicodeDecodeError):
+                return None
+    return None
+
+
+def render_config(version, sources, changelog=None):
     lines = [
         "[bumpversion]",
         f"current_version = {version}",
@@ -190,6 +205,8 @@ def render_config(version, sources):
         if not source.replace_all:
             lines.append("replace_all = False")
         lines.append("")
+    if changelog:
+        lines += [f"[bumpversion:file:{changelog}]", "changelog = keepachangelog", ""]
     return "\n".join(lines)
 
 

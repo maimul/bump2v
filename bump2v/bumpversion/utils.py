@@ -239,6 +239,17 @@ class ConfiguredFile:
             replacement, text, count=0 if self.replace_all else 1
         )
 
+    def find_version(self, version, context):
+        """(matches, found) for `bump2v check`: how often the search matches, and whether
+        the file counts as having the version (the bare version as written also counts
+        when the search is the default)."""
+        context["current_version"] = self._versionconfig.serialize(version, context)
+        matches = self.count_matches(self._versionconfig.search.format(**context))
+        found = matches > 0 or (
+            self._versionconfig.search == "{current_version}" and self.contains(version.original)
+        )
+        return matches, found
+
     def count_matches(self, search):
         """How many times `search` occurs in the file (line endings ignored)."""
         text, _ = read_text_raw(self.path)
@@ -253,3 +264,75 @@ class ConfiguredFile:
 
     def __repr__(self):
         return "<bumpversion.ConfiguredFile:{}>".format(self.path)
+
+
+CHANGELOG_FORMATS = ("keepachangelog", "keep-a-changelog")
+
+
+class KeepAChangelogFile(ConfiguredFile):
+    """A CHANGELOG.md in the Keep a Changelog format (https://keepachangelog.com).
+
+    A bump adds a `## [1.2.4] - 2026-12-29` heading under `## [Unreleased]`, so what was
+    unreleased becomes the release, and updates the compare links at the bottom:
+    `[Unreleased]: .../compare/v1.2.3...HEAD` becomes `.../compare/v1.2.4...HEAD` plus a
+    `[1.2.4]: .../compare/v1.2.3...v1.2.4` line. search and replace aren't used.
+    """
+
+    _HEADING = re.compile(r"##[ \t]*(?P<open>\[?)unreleased(?P<close>\]?)[ \t]*", re.IGNORECASE)
+    _LINK = re.compile(
+        r"(?P<label>\[unreleased\]):[ \t]*(?P<base>\S*/compare/)(?P<prev>\S+?)\.\.\.(?P<head>\S+?)[ \t]*",
+        re.IGNORECASE,
+    )
+
+    def _lines(self, text):
+        lines = text.splitlines(keepends=True)
+        return lines, [line.rstrip("\r\n") for line in lines]
+
+    def _heading_index(self, text):
+        _, contents = self._lines(text)
+        return next((i for i, c in enumerate(contents) if self._HEADING.fullmatch(c)), None)
+
+    def should_contain_version(self, version, context):
+        text, _ = read_text_raw(self.path)
+        if self._heading_index(text) is None:
+            raise VersionNotFoundException(
+                "Did not find a '## [Unreleased]' heading in file: '{}'".format(self.path)
+            )
+
+    def find_version(self, version, context):
+        text, _ = read_text_raw(self.path)
+        found = self._heading_index(text) is not None
+        return (1 if found else 0), found
+
+    def compute_replacement(self, current_version, new_version, context, previous=None):
+        if previous is not None:
+            before, had_bom = previous.after, previous.had_bom
+        else:
+            before, had_bom = read_text_raw(self.path)
+        current = self._versionconfig.serialize(current_version, context)
+        new = self._versionconfig.serialize(new_version, context)
+        lines, contents = self._lines(before)
+        index = self._heading_index(before)
+        released = re.compile(r"##[ \t]*\[?" + re.escape(new) + r"\]?(?:[ \t].*)?")
+        if index is None or any(released.fullmatch(c) for c in contents):
+            return FileChange(self.path, before, before, had_bom, 0)
+
+        newline = next((line[len(c):] for line, c in zip(lines, contents) if line != c), "\n")
+        match = self._HEADING.fullmatch(contents[index])
+        date = context["now"].strftime("%Y-%m-%d") if "now" in context else ""
+        heading = "## {}{}{}{}".format(
+            match.group("open"), new, match.group("close"), " - " + date if date else "")
+        lines[index] = contents[index] + newline + newline + heading + (
+            lines[index][len(contents[index]):] or "")
+
+        for i, content in enumerate(contents):
+            link = self._LINK.fullmatch(content)
+            if not link or current not in link.group("prev"):
+                continue
+            new_tag = link.group("prev").replace(current, new)
+            end = lines[i][len(content):]
+            lines[i] = "{}: {}{}...{}{}[{}]: {}{}...{}{}".format(
+                link.group("label"), link.group("base"), new_tag, link.group("head"), newline,
+                new, link.group("base"), link.group("prev"), new_tag, end)
+            break
+        return FileChange(self.path, before, "".join(lines), had_bom, 1)

@@ -33,7 +33,9 @@ from .exceptions import (
 )
 
 from .utils import (
+    CHANGELOG_FORMATS,
     ConfiguredFile,
+    KeepAChangelogFile,
     DiscardDefaultIfSpecifiedAppendAction,
     FileChange,
     keyvaluestring,
@@ -500,7 +502,8 @@ def _determine_config_file(explicit_config):
 
 
 # [tool.bumpversion] options bump2v understands; anything else is reported and ignored.
-_TOML_FILE_KEYS = {"search", "replace", "parse", "serialize", "ignore_missing_version", "replace_all"}
+_TOML_FILE_KEYS = {"search", "replace", "parse", "serialize", "ignore_missing_version", "replace_all",
+                   "changelog"}
 _TOML_PART_KEYS = {"values", "optional_value", "first_value"}
 
 
@@ -641,6 +644,55 @@ def _ini_set_current_version(text, new_version, parser_class):
     return edited if before == after else None
 
 
+_KEEP = "\x00"  # marks a continuation line configparser would otherwise change
+_INI_OPTION = re.compile(r"(?P<option>[^=:\s][^=:]*?)\s*[=:]")
+_VERBATIM_OPTIONS = ("search", "replace")
+
+
+def _protect_continuations(text):
+    """Keep multi-line search and replace values as written.
+
+    configparser drops a continuation line that starts with # or ; as a comment, and
+    strips each line's indentation, so the Keep a Changelog replace
+    (`## [{new_version}] - {now:%Y-%m-%d}` on its own line) silently did nothing
+    (c4urself/bump2version#235, #199). In search and replace, such lines get a marker
+    that _restore_continuations takes out after parsing. Indentation beyond the first
+    continuation line's is kept.
+    """
+    out = []
+    option, option_indent, base = None, 0, None
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        content = body.lstrip(" \t")
+        indent = len(body) - len(content)
+        if not content:
+            out.append(line)
+            continue
+        if option in _VERBATIM_OPTIONS and indent > option_indent:
+            base = indent if base is None else base
+            keep = min(base, indent)
+            if indent > keep or content[0] in "#;":
+                line = body[:keep] + _KEEP + body[keep:] + line[len(body):]
+            out.append(line)
+            continue
+        option, base = None, None
+        if indent == 0 or content[0] not in "#;[":
+            match = _INI_OPTION.match(content)
+            if match and content[0] not in "#;[":
+                option, option_indent = match.group("option").strip(), indent
+        out.append(line)
+    return "".join(out)
+
+
+def _restore_continuations(config):
+    for section in config.sections():
+        for option in _VERBATIM_OPTIONS:
+            if config.has_option(section, option):
+                value = config.get(section, option, raw=True)
+                if _KEEP in value:
+                    config.set(section, option, value.replace("\n" + _KEEP, "\n"))
+
+
 def _to_bool(value, option, section):
     try:
         return RawConfigParser.BOOLEAN_STATES[value.strip().lower()]
@@ -676,7 +728,8 @@ def _load_configuration(config_file, explicit_config, defaults):
     if config_file.endswith(".toml"):
         _fill_config_from_toml(config_file, config)
     else:
-        config.read_string(config_content)
+        config.read_string(_protect_continuations(config_content))
+        _restore_continuations(config)
     log_config = io.StringIO()
     config.write(log_config)
 
@@ -776,12 +829,22 @@ def _load_configuration(config_file, explicit_config, defaults):
             if isinstance(replace_all, str):
                 replace_all = _to_bool(replace_all, "replace_all", section_name)
 
+            file_class = ConfiguredFile
+            changelog = section_config.pop("changelog", None)
+            if changelog is not None:
+                if changelog.strip().lower() not in CHANGELOG_FORMATS:
+                    raise ValueError(
+                        "changelog = {!r} in [{}]: the format bump2v knows is "
+                        "keepachangelog".format(changelog, section_name)
+                    )
+                file_class = KeepAChangelogFile
+
             version_config = VersionConfig(**section_config)
             if section_type.get("file") == "glob":
                 for filename_glob in glob.glob(filename, recursive=True):
-                    files.append(ConfiguredFile(filename_glob, version_config, replace_all))
+                    files.append(file_class(filename_glob, version_config, replace_all))
             else:
-                files.append(ConfiguredFile(filename, version_config, replace_all))
+                files.append(file_class(filename, version_config, replace_all))
     return config, config_file_exists, config_newlines, part_configs, files
 
 

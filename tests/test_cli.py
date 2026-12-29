@@ -379,3 +379,79 @@ class TestPartArguments:
         with pytest.raises(UsageException) as raised:
             cli.main(["--dry-run"])
         assert raised.value.code == "missing_part"
+
+
+# --- T-035: multi-line search/replace kept as written (B3), Keep a Changelog target ---
+
+class TestMultilineValues:
+    """B3, c4urself/bump2version#235 and #199."""
+
+    def test_keep_a_changelog_recipe_with_a_heading_line(self, tmp_path, monkeypatch):
+        cfg = (b"[bumpversion]\ncurrent_version = 1.0.0\n\n[bumpversion:file:CHANGELOG.md]\n"
+               b"search = ## [Unreleased]\nreplace = ## [Unreleased]\n    \n"
+               b"    ## [{new_version}]\n")
+        out = _bump(tmp_path, monkeypatch, cfg, {"CHANGELOG.md": b"# Log\n\n## [Unreleased]\n\n- x\n"})
+        assert out["CHANGELOG.md"] == b"# Log\n\n## [Unreleased]\n\n## [1.0.1]\n\n- x\n"
+
+    def test_indentation_beyond_the_first_line_is_kept(self, tmp_path, monkeypatch):
+        cfg = (b"[bumpversion]\ncurrent_version = 1.0.0\n\n[bumpversion:file:values.yaml]\n"
+               b"search =\n  image:\n    tag: {current_version}\nreplace =\n  image:\n    tag: {new_version}\n")
+        data = b"other:\n  tag: 1.0.0\nimage:\n  tag: 1.0.0\n"
+        out = _bump(tmp_path, monkeypatch, cfg, {"values.yaml": data})
+        assert out["values.yaml"] == b"other:\n  tag: 1.0.0\nimage:\n  tag: 1.0.1\n"
+
+    def test_comment_lines_elsewhere_are_still_comments(self, tmp_path, monkeypatch):
+        cfg = (b"[bumpversion]\ncurrent_version = 1.0.0\n# a comment\nserialize =\n"
+               b"    {major}.{minor}.{patch}\n    # not a format\n\n[bumpversion:file:v.txt]\n")
+        out = _bump(tmp_path, monkeypatch, cfg, {"v.txt": b"1.0.0\n"})
+        assert out["v.txt"] == b"1.0.1\n"
+
+
+CHANGELOG = """# Changelog
+
+## [Unreleased]
+
+### Added
+- A new thing.
+
+## [1.0.0] - 2026-11-01
+
+[Unreleased]: https://github.com/o/r/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/o/r/releases/tag/v1.0.0
+"""
+
+
+class TestKeepAChangelog:
+    def _run(self, tmp_path, monkeypatch, changelog, section=b"changelog = keepachangelog\n"):
+        cfg = b"[bumpversion]\ncurrent_version = 1.0.0\n\n[bumpversion:file:CHANGELOG.md]\n" + section
+        return _bump(tmp_path, monkeypatch, cfg, {"CHANGELOG.md": changelog.encode()})
+
+    def test_release_heading_and_compare_links(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(cli.time_context, "now", __import__("datetime").datetime(2026, 12, 29))
+        out = self._run(tmp_path, monkeypatch, CHANGELOG)["CHANGELOG.md"].decode()
+        assert "## [Unreleased]\n\n## [1.0.1] - 2026-12-29\n\n### Added\n- A new thing." in out
+        assert ("[Unreleased]: https://github.com/o/r/compare/v1.0.1...HEAD\n"
+                "[1.0.1]: https://github.com/o/r/compare/v1.0.0...v1.0.1\n"
+                "[1.0.0]: https://github.com/o/r/releases/tag/v1.0.0\n") in out
+
+    def test_crlf_changelog_stays_crlf(self, tmp_path, monkeypatch):
+        out = self._run(tmp_path, monkeypatch, CHANGELOG.replace("\n", "\r\n"))["CHANGELOG.md"]
+        assert b"\n" not in out.replace(b"\r\n", b"")
+        assert b"## [1.0.1] - " in out
+
+    def test_no_unreleased_heading_is_not_found(self, tmp_path, monkeypatch):
+        with pytest.raises(VersionNotFoundException):
+            self._run(tmp_path, monkeypatch, "# Changelog\n\n## [1.0.0]\n")
+
+    def test_unknown_format_is_an_error(self, tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="keepachangelog"):
+            self._run(tmp_path, monkeypatch, CHANGELOG, b"changelog = towncrier\n")
+
+    def test_toml_config(self, tmp_path, monkeypatch):
+        pyproject = ('[tool.bumpversion]\ncurrent_version = "1.0.0"\n\n'
+                     '[[tool.bumpversion.files]]\nfilename = "CHANGELOG.md"\nchangelog = "keepachangelog"\n')
+        out = _run_core(tmp_path, monkeypatch,
+                        {"pyproject.toml": pyproject, "CHANGELOG.md": CHANGELOG}, "patch")
+        assert "## [Unreleased]\n\n## [1.0.1] - " in out["CHANGELOG.md"]
+        assert "## [1.0.0] - 2026-11-01" in out["CHANGELOG.md"]  # the old release stays
+        assert 'current_version = "1.0.1"' in out["pyproject.toml"]
