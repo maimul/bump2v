@@ -3,6 +3,7 @@
 Finished items moved out of [TRACKER.md](TRACKER.md), verbatim, newest first. Not read at session start.
 
 ## Done
+- T-036 2026-12-29 1.11.3 on PyPI: the description renders again (38 headings, 5 tables, 30 code blocks). PyPI shows .rst as plain text since 2026-12-07 (pypi/warehouse#21101), so README.md is now the PyPI description and README.rst is gone; all publish jobs green, image included. sync: —
 - T-033 2026-12-29 Research 06: every bump2version, bumpversion and bump-my-version issue checked against bump2v (about 20 already fixed, 8 bugs reproduced, features ranked) plus DevOps pain points: [docs/research/06-user-pain-points.md](docs/research/06-user-pain-points.md). sync: —
 - T-032 2026-12-29 1.11.2 on PyPI: tagline leads with what bump2v does, not "CLI wrapper" (READMEs, PyPI summary, CLAUDE.md, GitHub repo description); all publish jobs green. sync: —
 - T-029 2026-10-27 1.11.0 on PyPI: image ghcr.io/maimul/bump2v (amd64+arm64, public, tags 1.11.0/1.11/1/latest), GitLab templates `release` and `check` (11 emulated-runner checks green on Linux CI), docs site live with llms.txt. sync: —
