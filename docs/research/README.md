@@ -13,5 +13,6 @@ researcher's reading, not sourced fact. Check a claim against its source before 
 | [03-distribution-ci.md](03-distribution-ci.md) | How do non-Python teams and every CI system get bump2v, and what breaks in CI? |
 | [04-agent-friendly-cli.md](04-agent-friendly-cli.md) | What makes a CLI safe and easy for AI coding agents to use, and how do agents find it? |
 | [05-adoption-marketing.md](05-adoption-marketing.md) | How do small dev tools get adopted, and which events and channels fit? |
+| [06-user-pain-points.md](06-user-pain-points.md) | (2026-12-29) Which bump2version, bumpversion and bump-my-version issues does bump2v already fix, which bugs still reproduce, and what do DevOps users struggle with? |
 
 The plan built from these notes is [../ROADMAP.md](../ROADMAP.md).
