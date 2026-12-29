@@ -1,7 +1,6 @@
 import json
 import sys
 
-import pytest
 
 from bump2v import __main__ as bump2v_main
 from bump2v import init as setup

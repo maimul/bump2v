@@ -1,6 +1,5 @@
 from argparse import _AppendAction
 from difflib import unified_diff
-import io
 import logging
 import os
 import re

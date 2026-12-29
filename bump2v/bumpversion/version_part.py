@@ -159,7 +159,7 @@ class VersionConfig:
             return None
 
         regexp_one_line = "".join(
-            [l.split("#")[0].strip() for l in self.parse_regex.pattern.splitlines()]
+            [line.split("#")[0].strip() for line in self.parse_regex.pattern.splitlines()]
         )
 
         logger.info(
@@ -250,7 +250,7 @@ class VersionConfig:
                 )
                 chosen = serialize_format
                 logger.debug("Found '%s' to be a usable serialization format", chosen)
-            except IncompleteVersionRepresentationException as e:
+            except IncompleteVersionRepresentationException:
                 if not chosen:
                     chosen = serialize_format
             except MissingValueForSerializationException as e:

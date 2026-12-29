@@ -1,5 +1,5 @@
 import pytest
-from bump2v.bumpversion.version_part import VersionConfig, VersionPart, Version
+from bump2v.bumpversion.version_part import VersionConfig, VersionPart
 
 
 @pytest.fixture

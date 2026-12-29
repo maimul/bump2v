@@ -924,7 +924,7 @@ def _assemble_new_version(
             logger.info("Opportunistic finding of new_version failed: %s", e.message)
         except IncompleteVersionRepresentationException as e:
             logger.info("Opportunistic finding of new_version failed: %s", e.message)
-        except KeyError as e:
+        except KeyError:
             logger.info("Opportunistic finding of new_version failed")
     return new_version
 
