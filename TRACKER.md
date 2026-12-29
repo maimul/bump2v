@@ -11,7 +11,7 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
-- (none)
+- T-032 Tagline: drop "CLI wrapper" from README.md/.rst, the PyPI summary (pyproject.toml), CLAUDE.md and the GitHub repo description; lead with what it does, bump2version as the migration path.
 
 ## Next
 - T-013 Roadmap Phase 2: structured JSON/TOML/YAML/XML edits, presets, schemes and build counters, prereleases and environment-suffixed versions (`{version}-dev.{run}`, OCI-safe), tag-only targets, monorepo, hooks.
