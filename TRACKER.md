@@ -11,9 +11,11 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
-- T-032 Tagline: drop "CLI wrapper" from README.md/.rst, the PyPI summary (pyproject.toml), CLAUDE.md and the GitHub repo description; lead with what it does, bump2version as the migration path.
+- T-036 PyPI shows the description as raw text since 1.11.2: PyPI stopped rendering .rst on 2026-12-07 (pypi/warehouse#21101). README.md is now the PyPI description and README.rst is gone; done when 1.11.3 renders on PyPI.
 
 ## Next
+- T-034 Patch: fix the upstream bugs verified in research 06: B1 version inside a longer one (#71), B2 INI config rewrite loses comments (#185), B4 unknown part (#195), B5 rejected commit leaves a half bump (#124), B6 subdirectory (#225), B7 bare `--new-version` (#22).
+- T-035 Minor: B3 `#` lines in multi-line replace (#235) with a Keep a Changelog target, B8 `check` fails when the newest tag is ahead, a push preflight in `plan` (protected branch, remote ahead), recipe pages (prereleases, CalVer, PEP 440, dates, print the next version, protected branches per host).
 - T-013 Roadmap Phase 2: structured JSON/TOML/YAML/XML edits, presets, schemes and build counters, prereleases and environment-suffixed versions (`{version}-dev.{run}`, OCI-safe), tag-only targets, monorepo, hooks.
 - T-020 `check --unreleased` (refuse a version that is already published, for promotion to prod) and `check --branches dev,staging,main` (version drift across branches).
 - T-021 Decision: no stricter "HEAD is already a version commit" guard in 1.x. It would turn a green pipeline red when someone pushes a locally made version commit; the Action skips instead (bumped=false), and 2.0 can make it the default.
@@ -31,6 +33,6 @@ None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Done
 The last three; older items are in [TRACKER-ARCHIVE.md](TRACKER-ARCHIVE.md).
+- T-033 2026-12-29 Research 06: every bump2version, bumpversion and bump-my-version issue checked against bump2v (about 20 already fixed, 8 bugs reproduced, features ranked) plus DevOps pain points: [docs/research/06-user-pain-points.md](docs/research/06-user-pain-points.md). sync: —
+- T-032 2026-12-29 1.11.2 on PyPI: tagline leads with what bump2v does, not "CLI wrapper" (READMEs, PyPI summary, CLAUDE.md, GitHub repo description); all publish jobs green. sync: —
 - T-029 2026-10-27 1.11.0 on PyPI: image ghcr.io/maimul/bump2v (amd64+arm64, public, tags 1.11.0/1.11/1/latest), GitLab templates `release` and `check` (11 emulated-runner checks green on Linux CI), docs site live with llms.txt. sync: —
-- T-014 2026-10-27 1.10.0 on PyPI: pre-commit hook `bump2v-check` (CI job; run from GitHub, autoupdate picks v1.10.0), GitHub Release per version, `v1` tag at v1.10.0 (moved by the publish workflow). sync: —
-- T-023 2026-10-26 Team pilot, round 2: 12 pipelines on the Action (1.9.2); 11 first runs green end to end. Detail: [TRACKER-NOTES.md](TRACKER-NOTES.md#t-023) sync: —
