@@ -23,6 +23,8 @@ pyproject.toml          # Package metadata and dependencies (no external deps)
 requirements.txt        # Empty — no dependencies
 .bumpversion.cfg        # bump2v uses itself to version itself
 action.yml              # The GitHub Action (composite): runs bump2v from its own checkout
+version/action.yml      # Read-only step maimul/bump2v/version (`show --github-output`); PYTHONPATH is
+check/action.yml        #   the folder above it. Read-only step maimul/bump2v/check (`check --compare-to`)
 .pre-commit-hooks.yaml  # The pre-commit hook `bump2v-check` (runs `bump2v check`)
 Dockerfile              # The image ghcr.io/maimul/bump2v (.dockerignore keeps it to the package)
 templates/              # GitLab CI/CD templates (component format): release.yml, check.yml
@@ -205,7 +207,8 @@ Before running `bump2v minor` or `bump2v major`:
 `.github/workflows/pypi-publish.yml` triggers on version tags (`v[0-9]+.[0-9]+.[0-9]+`), not on the
 moving `v1` tag. It:
 1. Runs the tests (job `test`); the publish job needs it to pass
-2. Checks out the repo (`actions/checkout@v6`) and sets up Python (`actions/setup-python@v6`)
+2. Checks out the repo (`actions/checkout`) and sets up Python (`actions/setup-python`), both
+   pinned to a commit SHA
 3. Builds the wheel and sdist: `python -m build`
 4. Uploads with `pypa/gh-action-pypi-publish` (pinned to a commit SHA) through PyPI Trusted
    Publishing: the `deploy` job runs in the `pypi` environment with `id-token: write`, so there is
