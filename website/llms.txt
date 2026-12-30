@@ -7,7 +7,8 @@ Rules for agents working in a repo that uses bump2v:
 - Never edit version numbers by hand; bump2v keeps every file and the config in line.
 - Preview: `bump2v plan auto --json` changes nothing and returns the new version, files, commit message and tag as one JSON object.
 - Release: `bump2v release auto` (or `patch`, `minor`, `major`) bumps, commits, tags and pushes. `--no-push` keeps it local. A dirty working tree is refused.
-- Check: `bump2v check` exits 4 when a file has drifted from current_version, or a tag on this branch is newer than it.
+- Check: `bump2v check` exits 4 when a file has drifted from current_version, or a tag on this branch is newer than it. `--compare-to origin/main` also exits 4 when that branch, publishing the same versions, is ahead.
+- Read the version: `bump2v show current_version` prints it; `bump2v show --github-output` writes version, tag_name and next_<part> to $GITHUB_OUTPUT. `bump2v --version` prints bump2v's own version.
 - Exact version: `bump2v --new-version 2.0.0` (no part needed). Works from any subfolder of the repo.
 - Exit codes: 0 ok, 1 error, 2 usage, 3 dirty tree, 4 version not found or drift, 5 tag exists, 6 push failed, 7 nothing to release.
 - `auto` follows Conventional Commits since the last release: feat is minor, feat! or a BREAKING CHANGE footer is major, anything else is patch.
@@ -17,7 +18,8 @@ Rules for agents working in a repo that uses bump2v:
 - [Get started](https://maimul.github.io/bump2v/): install, first release, what a release does
 - [Your stack](https://maimul.github.io/bump2v/stacks/): config for Node, Python, Rust, Helm, Expo, .NET, Go and plain files
 - [Recipes](https://maimul.github.io/bump2v/recipes/): Keep a Changelog, prereleases, PEP 440, CalVer, dates, print the next version, protected branches
-- [GitHub Actions](https://maimul.github.io/bump2v/ci/github-actions/): the Action, its inputs and outputs, pinning, protected branches
+- [GitHub Actions](https://maimul.github.io/bump2v/ci/github-actions/): the Action, its inputs and outputs, the read-only version and check steps, GitHub Releases, pinning, protected branches
+- [Promote one build](https://maimul.github.io/bump2v/ci/gitops/): one version through dev, staging and production image tags, with Argo CD Image Updater, Kargo or Flux
 - [GitLab CI/CD](https://maimul.github.io/bump2v/ci/gitlab/): the release and check templates, push tokens, BUMP2V_* variables
 - [Any other CI](https://maimul.github.io/bump2v/ci/other/): what a release job needs, Bitbucket, the container image
 - [AI coding agents](https://maimul.github.io/bump2v/agents/): the Releasing section, permission rules, JSON and exit codes

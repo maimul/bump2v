@@ -11,13 +11,13 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
-- (none)
+- T-038 (in progress 2026-12-30; CLI, Action steps and docs committed locally, GitOps guide and workflow tests next) 1.13.0 "CI and GitOps": read-only Action steps `maimul/bump2v/version` and `maimul/bump2v/check` (sub-actions), `show --github-output`, opt-in `check --compare-to <ref>` (version_behind, for branches that publish to one image tag line), Action input `github-release`, `bump2v --version`, a GitOps guide (Argo CD Image Updater, Kargo, Flux: one version, environment-suffixed image tags), README quickstart, comparison table and demo GIF.
 
 ## Next
-- T-038 1.13.0 "CI and GitOps": read-only Action steps `maimul/bump2v/version` and `maimul/bump2v/check` (sub-actions), `show --github-output`, opt-in `check --compare-to <ref>` (version_behind, for branches that publish to one image tag line), Action input `github-release`, `bump2v --version`, a GitOps guide (Argo CD Image Updater, Kargo, Flux: one version, environment-suffixed image tags), README quickstart, comparison table and demo GIF.
 - T-039 Team adoption of 1.13: pin every pipeline (Action SHA or `==` for pip), the version step beside the hand-written read (shadow mode, staging then main), a `check` job on PRs, Releasing sections; owners decide the behaviour changes. Details stay in the private plan, not here.
+- T-040 Release gates (owner's question 2026-12-30: should bump2v run the tests and linters too?). Decision proposed, not taken: bump2v doesn't bundle pytest or linters (`a92e5ec` removed running the caller's tests on purpose; zero dependencies; Python-only). Instead, opt-in commands in the config that run before anything is written and stop the release when one fails (the repo's own preflight script, `npm test`, ...), the same mechanism as T-013's lockfile and changelog hooks, and failing the bump when a hook fails (research 06, finding 3). Its own plan after 1.13.
 - T-013 Roadmap Phase 2: structured JSON/TOML/YAML/XML edits, presets, schemes and build counters, prereleases and environment-suffixed versions (`{version}-dev.{run}`, OCI-safe), tag-only targets, monorepo, hooks.
-- T-020 `check --unreleased` (refuse a version that is already published, for promotion to prod) and `check --branches dev,staging,main` (version drift across branches).
+- T-020 `check --unreleased` (refuse a version that is already published, for promotion to prod) and `check --branches dev,staging,main` (version drift across branches; 1.13's `--compare-to` covers branches that publish the same versions).
 - T-021 Decision: no stricter "HEAD is already a version commit" guard in 1.x. It would turn a green pipeline red when someone pushes a locally made version commit; the Action skips instead (bumped=false), and 2.0 can make it the default.
 - T-015 Roadmap Phase 4: agent skill, Claude plugin marketplace, MCP server, agent eval.
 - T-016 Roadmap Phase 5, rest: `bump2v check` in team CI, the Releasing section in team repos' agent docs, a demo for the team, then Teh C Labs repos.

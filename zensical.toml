@@ -17,6 +17,7 @@ nav = [
   { "Recipes" = "recipes.md" },
   { "CI" = [
     { "GitHub Actions" = "ci/github-actions.md" },
+    { "Promote one build (GitOps)" = "ci/gitops.md" },
     { "GitLab CI/CD" = "ci/gitlab.md" },
     { "Any other CI" = "ci/other.md" },
   ] },

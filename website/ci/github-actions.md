@@ -21,7 +21,7 @@ jobs:
       sha: ${{ steps.bump.outputs.sha }}
       bumped: ${{ steps.bump.outputs.bumped }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0             # auto reads the commits since the last release
       - id: bump
@@ -34,7 +34,7 @@ jobs:
     if: needs.release.outputs.bumped == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.sha }}   # the version commit itself
       - run: docker build -t "app:${{ needs.release.outputs.version }}" .
@@ -57,6 +57,7 @@ jobs:
 | `retry` | `3` | More tries when another run pushed first |
 | `working-directory` | `.` | Where the bump2v config is |
 | `args` | | Extra bump2v options, for example `--config-file release.cfg` |
+| `github-release` | `false` | `true` creates a GitHub Release for the new tag after the push, with GitHub's generated notes |
 
 | Output | |
 |---|---|
@@ -68,7 +69,67 @@ jobs:
 | `pushed` | `true` when the commit and tag were pushed |
 
 The Action needs Python 3.11 or newer on the runner; GitHub-hosted runners have it. On a
-self-hosted runner without it, add `actions/setup-python` first.
+self-hosted runner without it, add `actions/setup-python` first. `github-release` also needs the
+`gh` CLI (on GitHub-hosted runners already) and `contents: write`, which the push needs anyway.
+
+## Read the version, check it: two read-only steps
+
+Two more steps live in the same repository and change nothing: no commit, tag or push.
+
+**`maimul/bump2v/version`** reads the config, for a job that builds or deploys what an earlier
+run released. No `grep` or `jq` on version files:
+
+```yaml
+      - uses: actions/checkout@v7
+      - id: version
+        uses: maimul/bump2v/version@v1
+      - run: docker build -t "app:${{ steps.version.outputs.version }}-rc.${{ github.run_number }}" .
+```
+
+| Output | |
+|---|---|
+| `version` | `current_version` from the config |
+| `tag-name` | The tag `tag_name` makes for it, for example `v1.4.2` |
+| `next-major`, `next-minor`, `next-patch` | What each bump would give |
+
+**`maimul/bump2v/check`** fails a pull request when a file listed in the config no longer holds
+`current_version`, or when a tag on the branch is newer than it (a release that didn't come back):
+
+```yaml
+on: pull_request
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0     # the tag checks need the history and tags
+          persist-credentials: false
+      - uses: maimul/bump2v/check@v1
+```
+
+In a shallow clone (the `actions/checkout` default) the check still compares the files, and warns
+that it saw only part of the tags.
+
+`compare-to` is for two branches that publish builds to the **same versions**, for example a
+maintenance branch and `main` both pushing `X.Y.Z-dev.N` images to one repository. When the other
+branch has a higher `current_version`, this branch's builds sort below its builds, and a deploy
+that takes the highest version never picks them. The check fails before that happens:
+
+```yaml
+      - uses: maimul/bump2v/check@v1
+        with:
+          compare-to: origin/main    # more than one: separate them with spaces or new lines
+```
+
+Leave it off for branches that are behind on purpose, such as staging behind development: there
+being behind is the normal state. See [Promote one build](gitops.md) for the whole flow.
+
+Both steps take `working-directory` and `args` like the release step, and pin the same way:
+`maimul/bump2v/check@<commit>` runs the code of that commit.
 
 ## Pinning
 
@@ -78,10 +139,10 @@ so for a pipeline that must run exactly the code you reviewed, pin the commit, a
 recommends for third-party actions:
 
 ```yaml
-        uses: maimul/bump2v@27d7a8829ed3b0c5ae465f5d3dfc8d83e6e37736  # v1.9.2
+        uses: maimul/bump2v@a2a83457b4fa7fd23e3fa0822c9930ef320c290e  # v1.12.1
 ```
 
-`git ls-remote https://github.com/maimul/bump2v 'refs/tags/v1.9.2^{}'` prints the commit for a
+`git ls-remote https://github.com/maimul/bump2v 'refs/tags/v1.12.1^{}'` prints the commit for a
 version, and Dependabot (`package-ecosystem: github-actions`) keeps SHA pins up to date.
 
 ## Protected branches
@@ -96,7 +157,7 @@ requests or status checks. Let a GitHub App bypass the rule, and push with its t
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_KEY }}
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}   # the Action pushes with this
@@ -111,14 +172,16 @@ after it on `bumped`, as in the example at the top.
 ## Without the Action
 
 ```yaml
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: bump
         run: |
-          pip install "bump2v>=1.11,<2"
+          pip install "bump2v>=1.13,<2"
           bump2v release auto --sync --retry 3 --github-output
 ```
 
 `--github-output` writes the same outputs as the Action (`version`, `previous_version`, `tag`,
 `sha`, `bumped`, `pushed`) to `$GITHUB_OUTPUT`. Exit code 7 means the tip is already released.
+`bump2v show --github-output` writes the `version` step's outputs (`version`, `tag_name`,
+`next_major`, ...), and `bump2v check --compare-to origin/main` is the `check` step.

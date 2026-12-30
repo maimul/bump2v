@@ -122,6 +122,10 @@ bump2v show current_version                             # 1.2.3
 ```
 
 `plan` changes nothing, so it's safe in a pull request job, for example to name a preview build.
+In GitHub Actions, `bump2v show --github-output` (or the
+[`maimul/bump2v/version` step](ci/github-actions.md#read-the-version-check-it-two-read-only-steps))
+gives later steps `version`, `tag_name` and `next_major`, `next_minor`, `next_patch`, with no
+`grep` on version files.
 
 ## Set an exact version
 
@@ -164,3 +168,15 @@ could collide with a tag that exists). Tags on other branches don't count, so a 
 branch at 1.5.3 is fine while `main` is tagged `v2.0.0`. A newer tag on no branch at all, which is
 what a release whose push failed leaves behind, gets a warning when the next bump would stop on it. bump2v's
 [pre-commit hook](https://github.com/maimul/bump2v#pre-commit-hook) runs it on every commit.
+
+Two branches that publish builds to the same versions (a maintenance branch and `main`, both
+pushing `X.Y.Z-dev.N` images to one repository) can drift apart: once `main` is at 2.4.0, a fix
+released from the branch as 2.3.2 sorts below every `main` build. Name the other branch and
+`check` fails first (exit 4, `version_behind`):
+
+```sh
+bump2v check --compare-to origin/main
+```
+
+It reads `current_version` from the config on that branch, so it works without tags and in a
+shallow clone, as long as the branch was fetched.

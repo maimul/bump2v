@@ -5,7 +5,10 @@
 Coming from [bump2version](https://github.com/c4urself/bump2version)? bump2v started as its fork and reads your existing `.bumpversion.cfg` unchanged; the main difference is that it also pushes. See the [migration guide](https://maimul.github.io/bump2v/migrate/).
 
 ```zsh
-pip install bump2v        # or: pipx install bump2v
+pipx install bump2v       # or: pip install bump2v
+bump2v init               # finds where your project keeps its version, writes .bumpversion.cfg
+bump2v plan patch         # shows the new version, the files, the commit and the tag; changes nothing
+bump2v patch              # 1.0.0 → 1.0.1 in every file, then commits, tags and pushes
 ```
 
 Requires Python 3.11 or newer (older Pythons get 1.6.x). No other dependencies.
@@ -69,6 +72,18 @@ bump2v patch --dry-run     # the older form; also changes nothing (--verbose sho
 
 bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` or `commit = False` there is nothing new, so nothing is pushed.
 
+### Compared with similar tools
+
+| | bump2v | [bump-my-version](https://github.com/callowayproject/bump-my-version) | [Commitizen](https://github.com/commitizen-tools/commitizen) |
+|---|---|---|---|
+| Needs | Python 3.11+, nothing else | Python, plus click, rich and Pydantic | Python, plus its dependencies |
+| Config | `.bumpversion.cfg` (bump2version's, unchanged) or `[tool.bumpversion]` | `[tool.bumpversion]` | `pyproject.toml` or `.cz.toml` |
+| Picks the bump from your commits | Yes, `auto` (Conventional Commits) | No | Yes |
+| Pushes the commit and tag | Yes, together or not at all | No | No |
+| Changelog | Moves Keep a Changelog's Unreleased section under the new version | No | Writes it from your commits |
+
+Checked against each tool's own README and docs in October 2026 ([notes and sources](https://github.com/maimul/bump2v/blob/main/docs/research/01-landscape.md)). bump2v also covers CI: a GitHub Action that is safe when runs overlap, GitLab templates, a container image, and `--json` with stable exit codes on every command.
+
 ---
 
 ## Commands
@@ -79,9 +94,10 @@ bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` 
 | `bump2v auto` | The same, with the part picked from your commit messages (see below) |
 | `bump2v release <part\|auto>` | The same as `bump2v <part>`, named explicitly |
 | `bump2v plan <part\|auto>` | Show what a bump would do, and test that the push would go through. Changes nothing |
-| `bump2v show [field ...]` | Print `current_version`, `files`, `tag_name`, `next.major`, `next.minor`, `next.patch`, ... |
-| `bump2v check` | Fail with exit code 4 if a configured file doesn't contain `current_version`, or a tag on this branch is newer than it |
+| `bump2v show [field ...]` | Print `current_version`, `files`, `tag_name`, `next.major`, `next.minor`, `next.patch`, ... `--github-output` also writes `version`, `tag_name` and `next_<part>` to `$GITHUB_OUTPUT` |
+| `bump2v check` | Fail with exit code 4 if a configured file doesn't contain `current_version`, or a tag on this branch is newer than it. `--compare-to <branch>` (repeatable) also fails when that branch, publishing the same versions, has a higher `current_version`. Warns in a shallow clone, where it sees only some tags |
 | `bump2v init [--agents]` | Write `.bumpversion.cfg` for this project. `--agents` also adds release instructions for AI coding agents |
+| `bump2v --version` | Print bump2v's own version |
 
 Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`. For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
 
@@ -219,7 +235,7 @@ jobs:
       version: ${{ steps.bump.outputs.version }}
       sha: ${{ steps.bump.outputs.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0           # auto reads the commits since the last release
       - id: bump
@@ -230,7 +246,7 @@ jobs:
   build:
     needs: release
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.sha }}   # build the version commit itself
 ```
@@ -243,23 +259,36 @@ What the action does for you:
 - **Pushes atomically.** The branch and tag land together or not at all, so no orphan tags.
 - **Outputs** `version`, `previous-version`, `tag`, `sha` (the commit to build), `bumped`, `pushed`.
 - **Runs from its own commit.** No `pip install`, nothing downloaded; pin it by SHA and that exact code runs. Needs Python 3.11+ on the runner (GitHub-hosted runners have it).
+- **Makes the GitHub Release** when you ask: `github-release: "true"` creates it for the new tag, with GitHub's generated notes.
 
-Inputs: `part` (`auto`), `push` (`true`), `retry` (`3`), `working-directory` (`.`), `args` (extra bump2v options).
+Inputs: `part` (`auto`), `push` (`true`), `retry` (`3`), `working-directory` (`.`), `args` (extra bump2v options), `github-release` (`false`).
+
+**Two read-only steps** in the same repository change nothing:
+
+```yaml
+      - id: version
+        uses: maimul/bump2v/version@v1   # outputs version, tag-name, next-major, next-minor, next-patch
+      - uses: maimul/bump2v/check@v1     # fails on a version file that drifted, or a newer tag on the branch
+        with:
+          compare-to: origin/main        # optional: also fail if main, publishing the same versions, is ahead
+```
+
+Use `version` in a job that builds or deploys what an earlier run released, and `check` on pull requests (with `fetch-depth: 0` for the tag checks). For image tags per environment and Argo CD, Kargo or Flux deploying them, see [Promote one build](https://maimul.github.io/bump2v/ci/gitops/).
 
 **Pinning.** `@v1` follows the newest 1.x release. It moves only after that version has passed the tests on Linux, macOS and Windows and reached PyPI, and it never moves to 2.0. A tag can still be moved, so for a pipeline that must run exactly the code you reviewed, pin the commit, as GitHub recommends for third-party actions:
 
 ```yaml
-        uses: maimul/bump2v@27d7a8829ed3b0c5ae465f5d3dfc8d83e6e37736  # v1.9.2
+        uses: maimul/bump2v@271fd9337f542aef1e4733ff470a8c4a065dec2b  # v1.12.0
 ```
 
-`git ls-remote https://github.com/maimul/bump2v 'refs/tags/v1.9.2^{}'` prints the commit for a version. Dependabot (`package-ecosystem: github-actions`) keeps SHA pins up to date.
+`git ls-remote https://github.com/maimul/bump2v 'refs/tags/v1.12.0^{}'` prints the commit for a version. Dependabot (`package-ecosystem: github-actions`) keeps SHA pins up to date.
 
 ---
 
 ## In CI pipelines
 
 ```yaml
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # auto reads the commits since the last tag
       - name: Bump, tag and push
@@ -351,7 +380,7 @@ Output is plain text (no emoji) when it isn't going to a terminal, or when `NO_C
 | 1 | Other error |
 | 2 | Bad arguments or config |
 | 3 | Working tree has uncommitted changes |
-| 4 | A configured file doesn't contain the current version, there is no current version, or (`check`) a tag on this branch is newer |
+| 4 | A configured file doesn't contain the current version, there is no current version, or (`check`) a tag on this branch is newer, or a `--compare-to` branch is ahead |
 | 5 | The new tag already exists |
 | 6 | Push failed (or HEAD is detached); the commit and tag are local |
 | 7 | Nothing to release |
@@ -362,7 +391,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 
 ```json
 {
-  "format_version": "1.2",
+  "format_version": "1.3",
   "command": "plan",
   "ok": true,
   "current_version": "1.2.3",
@@ -375,7 +404,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 }
 ```
 
-On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. `format_version` changes minor for added fields and major for removed or renamed ones.
+On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`.
 
 ---
 
