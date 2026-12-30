@@ -1,0 +1,43 @@
+name: bump2v check
+description: Fail when a version file drifted from the config, a newer tag is on the branch, or (opt-in) a branch that publishes the same versions is ahead. Changes nothing.
+author: maimul
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  working-directory:
+    description: Directory that holds the bump2v config
+    default: "."
+  compare-to:
+    description: >-
+      Branches (or commits) that publish to the same versions as this one, separated by spaces
+      or new lines, for example origin/development. The check fails when one of them has a
+      higher current_version. Off when empty.
+    default: ""
+  args:
+    description: Extra bump2v options, for example --config-file release.cfg
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        # Run bump2v from this action's own checkout (the folder above this one).
+        PYTHONPATH: ${{ github.action_path }}/..
+        BUMP2V_COMPARE_TO: ${{ inputs.compare-to }}
+        BUMP2V_ARGS: ${{ inputs.args }}
+      run: |
+        python=$(command -v python3 || command -v python)
+        "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+          echo "::error::bump2v needs Python 3.11 or newer. Add actions/setup-python before this step."
+          exit 1
+        }
+        args=(check)
+        set -f  # split compare-to on spaces and new lines, but don't expand globs
+        for ref in $BUMP2V_COMPARE_TO; do args+=(--compare-to "$ref"); done
+        # BUMP2V_ARGS is a list of options, so it is split on purpose.
+        # shellcheck disable=SC2086
+        "$python" -m bump2v "${args[@]}" $BUMP2V_ARGS

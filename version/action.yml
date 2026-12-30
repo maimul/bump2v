@@ -1,0 +1,52 @@
+name: bump2v version
+description: Read the current version, its tag and the next versions from the bump2v config. Changes nothing.
+author: maimul
+branding:
+  icon: tag
+  color: blue
+
+inputs:
+  working-directory:
+    description: Directory that holds the bump2v config
+    default: "."
+  args:
+    description: Extra bump2v options, for example --config-file release.cfg
+    default: ""
+
+outputs:
+  version:
+    description: current_version from the config
+    value: ${{ steps.show.outputs.version }}
+  tag-name:
+    description: The tag tag_name makes for this version, for example v1.4.2 (whether or not tagging is on)
+    value: ${{ steps.show.outputs.tag_name }}
+  next-major:
+    description: The version a major bump would give
+    value: ${{ steps.show.outputs.next_major }}
+  next-minor:
+    description: The version a minor bump would give
+    value: ${{ steps.show.outputs.next_minor }}
+  next-patch:
+    description: The version a patch bump would give
+    value: ${{ steps.show.outputs.next_patch }}
+
+runs:
+  using: composite
+  steps:
+    - id: show
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        # Run bump2v from this action's own checkout (the folder above this one):
+        # no install, and pinning the action to a commit pins the code that runs.
+        PYTHONPATH: ${{ github.action_path }}/..
+        BUMP2V_ARGS: ${{ inputs.args }}
+      run: |
+        python=$(command -v python3 || command -v python)
+        "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+          echo "::error::bump2v needs Python 3.11 or newer. Add actions/setup-python before this step."
+          exit 1
+        }
+        # BUMP2V_ARGS is a list of options, so it is split on purpose.
+        # shellcheck disable=SC2086
+        "$python" -m bump2v show --github-output $BUMP2V_ARGS

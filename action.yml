@@ -21,6 +21,11 @@ inputs:
   args:
     description: Extra bump2v options, for example --config-file release.cfg
     default: ""
+  github-release:
+    description: >-
+      "true" creates a GitHub Release for the new tag, with GitHub's generated notes, after a
+      successful push. Needs permissions contents: write.
+    default: "false"
 
 outputs:
   version:
@@ -75,3 +80,13 @@ runs:
           exit 0
         fi
         exit "$code"
+
+    - if: inputs.github-release == 'true' && steps.bump.outputs.pushed == 'true' && steps.bump.outputs.tag != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ steps.bump.outputs.tag }}
+      # --verify-tag: never let gh create the tag; it must be the one bump2v pushed.
+      run: gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
