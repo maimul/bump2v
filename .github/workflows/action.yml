@@ -1,5 +1,6 @@
 # Runs the bump2v GitHub Action (action.yml at the repo root) against a throwaway
-# repo whose remote another "run" has already pushed to, on all three OSes.
+# repo whose remote another "run" has already pushed to, on all three OSes; then the
+# read-only steps (version/, check/) and github-release, with a stand-in gh.
 
 name: Action
 
@@ -99,3 +100,89 @@ jobs:
           test "$VERSION" = 1.1.0
           test "$BUMPED" = false
           test "$(git -C "$RUNNER_TEMP/remote.git" tag --list | wc -l | tr -d ' ')" = 2
+
+      - id: version
+        uses: ./version
+        with:
+          working-directory: ${{ runner.temp }}/work
+
+      - name: The version step reads the released version
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG_NAME: ${{ steps.version.outputs.tag-name }}
+          NEXT_MAJOR: ${{ steps.version.outputs.next-major }}
+          NEXT_MINOR: ${{ steps.version.outputs.next-minor }}
+          NEXT_PATCH: ${{ steps.version.outputs.next-patch }}
+        run: |
+          set -euo pipefail
+          echo "version=$VERSION tag-name=$TAG_NAME next=$NEXT_MAJOR/$NEXT_MINOR/$NEXT_PATCH"
+          test "$VERSION" = 1.1.0
+          test "$TAG_NAME" = v1.1.0
+          test "$NEXT_MAJOR" = 2.0.0
+          test "$NEXT_MINOR" = 1.2.0
+          test "$NEXT_PATCH" = 1.1.1
+
+      - uses: ./check
+        with:
+          working-directory: ${{ runner.temp }}/work
+
+      - name: Make a branch that publishes the same versions and is ahead
+        shell: bash
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set -euo pipefail
+          git checkout -q -b ahead
+          sed 's/^current_version = .*/current_version = 9.0.0/' .bumpversion.cfg > cfg.tmp
+          mv cfg.tmp .bumpversion.cfg
+          printf '9.0.0\n' > VERSION
+          git commit -qam "Bump version: 1.1.0 → 9.0.0"
+          git checkout -q main
+
+      - id: behind
+        uses: ./check
+        continue-on-error: true
+        with:
+          working-directory: ${{ runner.temp }}/work
+          compare-to: |
+            main
+            ahead
+
+      - name: The check failed because the other branch is ahead
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.behind.outcome }}
+        run: test "$OUTCOME" = failure
+
+      - name: Put a stand-in gh first on PATH, and a fix to release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stub"
+          # Records what the Action asks gh to do, instead of calling GitHub.
+          cat > "$RUNNER_TEMP/stub/gh" <<'STUB'
+          #!/usr/bin/env bash
+          printf '%s\n' "$*" "$GH_REPO" > "$RUNNER_TEMP/gh-args"
+          STUB
+          chmod +x "$RUNNER_TEMP/stub/gh"
+          echo "$RUNNER_TEMP/stub" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP/work"
+          echo fix2 > fix2.txt && git add fix2.txt && git commit -qm "fix: another fix"
+
+      - id: released
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/work
+          github-release: "true"
+
+      - name: The Action asked gh for a release of the pushed tag
+        shell: bash
+        env:
+          TAG: ${{ steps.released.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$TAG" = v1.1.1
+          cat "$RUNNER_TEMP/gh-args"
+          test "$(sed -n 1p "$RUNNER_TEMP/gh-args")" = "release create v1.1.1 --verify-tag --generate-notes --title v1.1.1"
+          test "$(sed -n 2p "$RUNNER_TEMP/gh-args")" = "$REPO"
