@@ -170,8 +170,8 @@ what a release whose push failed leaves behind, gets a warning when the next bum
 [pre-commit hook](https://github.com/maimul/bump2v#pre-commit-hook) runs it on every commit.
 
 Two branches that publish builds to the same versions (a maintenance branch and `main`, both
-pushing `X.Y.Z-dev.N` images to one repository) can drift apart: once `main` is at 2.4.0, a fix
-released from the branch as 2.3.2 sorts below every `main` build. Name the other branch and
+pushing `X.Y.Z-dev.N` images to one repository) can drift apart: once `main` is at 4.3.0, a fix
+released from the branch as 4.2.1 sorts below every `main` build. Name the other branch and
 `check` fails first (exit 4, `version_behind`):
 
 ```sh

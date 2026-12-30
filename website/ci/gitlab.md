@@ -87,7 +87,7 @@ script whether there's anything to do, as the build job above does.
 | `stage` | `release` | |
 | `image` | `ghcr.io/maimul/bump2v:<this version>` | |
 
-`check`: `stage` (`test`), `args`, `image`.
+`check`: `stage` (`test`), `args`, `image`. It clones with `GIT_DEPTH: 0`, since the tag checks need the history.
 
 ## How it's tested
 

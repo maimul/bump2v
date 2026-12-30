@@ -1099,7 +1099,8 @@ def cmd_check(args, opts, out):
             out.data(f"MISSING  {entry['path']}  ({entry.get('error', 'no ' + str(settings.known_args.current_version))})")
     if shallow and settings.defaults.get("tag"):
         out.say("warning: this is a shallow clone, so the tag checks see only the history and "
-                "tags it fetched. In GitHub Actions, check out with fetch-depth: 0.")
+                "tags it fetched. Fetch all of it: fetch-depth: 0 in actions/checkout, "
+                "GIT_DEPTH: 0 in GitLab CI, or git fetch --unshallow.")
     if tag and not tag["exists"]:
         out.say(f"warning: tag {tag['name']} for the current version does not exist.")
     # Only the ones in the way of a bump: a CI clone often has just one branch, so a

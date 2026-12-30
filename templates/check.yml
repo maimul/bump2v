@@ -16,6 +16,8 @@ spec:
 bump2v-check:
   stage: $[[ inputs.stage ]]
   image: $[[ inputs.image ]]
+  variables:
+    GIT_DEPTH: 0         # the tag checks need the history, not just the last commits
   script:
     # The tags, so the check can also say whether the current version was tagged.
     - git fetch --quiet --tags origin || true

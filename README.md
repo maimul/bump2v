@@ -76,13 +76,13 @@ bump2v pushes only what the run itself created. With `--dry-run`, `--no-commit` 
 
 | | bump2v | [bump-my-version](https://github.com/callowayproject/bump-my-version) | [Commitizen](https://github.com/commitizen-tools/commitizen) |
 |---|---|---|---|
-| Needs | Python 3.11+, nothing else | Python, plus click, rich and Pydantic | Python, plus its dependencies |
-| Config | `.bumpversion.cfg` (bump2version's, unchanged) or `[tool.bumpversion]` | `[tool.bumpversion]` | `pyproject.toml` or `.cz.toml` |
+| Needs | Python 3.11+, nothing else | Python, plus Pydantic, rich, click and more | Python, plus Jinja2, PyYAML, questionary and more |
+| Config | `.bumpversion.cfg` (bump2version's, unchanged) or `[tool.bumpversion]` | `[tool.bumpversion]`; reads `.bumpversion.cfg` as legacy | `pyproject.toml` or `.cz.toml` |
 | Picks the bump from your commits | Yes, `auto` (Conventional Commits) | No | Yes |
-| Pushes the commit and tag | Yes, together or not at all | No | No |
-| Changelog | Moves Keep a Changelog's Unreleased section under the new version | No | Writes it from your commits |
+| Pushes | The commit and the tag, together or not at all | The tag only (`push_tag`) | No; its CI guide runs `git push` after it |
+| Changelog | Moves Keep a Changelog's Unreleased section under the new version | A search and replace you write for `CHANGELOG.md` | Writes it from your commits |
 
-Checked against each tool's own README and docs in October 2026 ([notes and sources](https://github.com/maimul/bump2v/blob/main/docs/research/01-landscape.md)). bump2v also covers CI: a GitHub Action that is safe when runs overlap, GitLab templates, a container image, and `--json` with stable exit codes on every command.
+Checked against each tool's own docs in December 2026 (bump-my-version 1.9.1, Commitizen 4.21.3); [background notes](https://github.com/maimul/bump2v/blob/main/docs/research/01-landscape.md). bump2v also covers CI: a GitHub Action that is safe when runs overlap, GitLab templates, a container image, and `--json` with stable exit codes on every command.
 
 ---
 
