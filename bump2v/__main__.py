@@ -13,6 +13,7 @@ import sys
 import time
 import tomllib
 
+from bump2v import __version__
 from bump2v.bumpversion import cli as core
 from bump2v.bumpversion.exceptions import (
     CommitFailedException,
@@ -43,7 +44,10 @@ usage: bump2v <part|auto> [options]          bump, commit, tag and push
        bump2v release <part|auto> [options]  same as `bump2v <part>`, named explicitly
        bump2v --new-version X.Y.Z [options]  set an exact version instead of bumping a part
        bump2v show [field ...]               print the current version and settings
-       bump2v check                          check every configured file has the current version
+       bump2v check [--compare-to REF ...]   check every configured file has the current version;
+                                             --compare-to also fails if a branch that publishes
+                                             the same versions is ahead (repeatable)
+       bump2v --version                      print bump2v's own version
        bump2v init [--agents]                write a config for this project; --agents also adds
                                              release instructions to CLAUDE.md or AGENTS.md
 
@@ -59,7 +63,8 @@ options:
   --retry N     if another run pushed first, drop this run's version commit and
                 tag, sync and bump again, up to N more times (implies --sync)
   --github-output  write version, previous_version, tag, sha, bumped and pushed
-                to $GITHUB_OUTPUT (also when there is nothing to release)
+                to $GITHUB_OUTPUT (also when there is nothing to release). With
+                `show`: version, tag_name and next_<part> (next_major, ...)
   --dry-run     change nothing; same as `plan`
   bump2v <part> --help lists every bumpversion option (--config-file,
   --allow-dirty, --no-commit, --no-tag, --new-version, ...)
@@ -260,7 +265,8 @@ _OWN_FLAGS = {
 
 def _own_flags(argv):
     """Take bump2v's own flags out of argv; the rest goes to the bumpversion core."""
-    opts = {"json": False, "push": None, "sync": False, "github_output": False, "retry": 0}
+    opts = {"json": False, "push": None, "sync": False, "github_output": False, "retry": 0,
+            "compare_to": []}
     rest = []
     argv = list(argv)
     while argv:
@@ -274,6 +280,12 @@ def _own_flags(argv):
                 raise Failure(EXIT_USAGE, "usage", f"--retry needs a number, got {value!r}",
                               hint="For example: --retry 3")
             opts["retry"] = int(value)
+        elif arg == "--compare-to" or arg.startswith("--compare-to="):
+            value = arg.partition("=")[2] if "=" in arg else (argv.pop(0) if argv else "")
+            if not value or value.startswith("-"):
+                raise Failure(EXIT_USAGE, "usage", "--compare-to needs a branch or commit",
+                              hint="For example: bump2v check --compare-to origin/main")
+            opts["compare_to"].append(value)
         else:
             rest.append(arg)
     if opts["json"]:
@@ -854,6 +866,20 @@ def cmd_show(args, opts, out):
         "next": nxt,
     }
 
+    if opts["github_output"]:
+        if info["current_version"] is None:
+            raise Failure(
+                EXIT_VERSION_NOT_FOUND, "no_current_version",
+                "No current_version, so there is no version to write to $GITHUB_OUTPUT.",
+                hint="Is there a .bumpversion.cfg (or [tool.bumpversion]) with "
+                     "current_version on this branch?",
+            )
+        _write_github_output(out, {
+            "version": info["current_version"],
+            "tag_name": info["tag_name"] or "",
+            **{f"next_{part}": value for part, value in nxt.items()},
+        })
+
     if fields:
         for field in fields:
             value = info
@@ -955,6 +981,66 @@ def _newer_tags(settings, version):
     return ahead, orphans
 
 
+def _version_at(ref, config_file):
+    """current_version as the config says on `ref` (a branch, tag or commit)."""
+    if _git("rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode != 0:
+        raise Failure(
+            EXIT_ERROR, "unknown_ref", f"--compare-to {ref}: no such branch or commit in this clone.",
+            hint=f"Fetch it first (for a branch: git fetch origin {ref.split('/')[-1]}). In "
+                 "GitHub Actions, actions/checkout with fetch-depth: 0 fetches every branch.",
+        )
+    try:
+        path = os.path.relpath(config_file)
+    except ValueError:  # another drive on Windows
+        path = config_file
+    path = path.replace(os.sep, "/")
+    shown = _git("show", f"{ref}:./{path}")
+    version = None
+    if shown.returncode == 0:
+        text = shown.stdout.lstrip("\ufeff")
+        try:
+            if path.endswith(".toml"):
+                table = tomllib.loads(text).get("tool", {}).get("bumpversion") or {}
+                version = table.get("current_version")
+            else:
+                parser = configparser.RawConfigParser()
+                parser.read_string(text)
+                version = parser.get("bumpversion", "current_version", fallback=None)
+        except (tomllib.TOMLDecodeError, configparser.Error):
+            version = None
+    if not version:
+        raise Failure(
+            EXIT_VERSION_NOT_FOUND, "no_current_version",
+            f"--compare-to {ref}: {path} there has no current_version.",
+            hint=f"Compare only to branches that keep their version in {path}.",
+        )
+    return str(version)
+
+
+def _compare_to(refs, settings, version):
+    """[{"ref", "version"}] per ref, and the one furthest ahead of `version` (or None)."""
+    if not Git.is_usable():
+        raise Failure(EXIT_USAGE, "usage", "--compare-to needs a git repository.")
+    order = list(settings.version_config.order())
+    current = _version_key(version, order)
+    compared, behind, behind_key = [], None, None
+    for ref in refs:
+        entry = {"ref": ref, "version": _version_at(ref, settings.config_file)}
+        compared.append(entry)
+        parsed = settings.version_config.parse(entry["version"])
+        key = _version_key(parsed, order) if parsed is not None else None
+        if key is None or current is None:
+            raise Failure(
+                EXIT_VERSION_NOT_FOUND, "unparsable_version",
+                f"--compare-to {ref}: can't compare {entry['version']} with "
+                f"{settings.known_args.current_version}.",
+                hint="The two branches must use the same version format (parse).",
+            )
+        if key > current and (behind_key is None or key > behind_key):
+            behind, behind_key = entry, key
+    return compared, behind
+
+
 def cmd_check(args, opts, out):
     settings = _settings(args)
     version = settings.current_version
@@ -978,6 +1064,12 @@ def cmd_check(args, opts, out):
     tag = None
     tag_ahead = None
     orphan_tags = []
+    shallow = None
+    if Git.is_usable():
+        shallow = _git("rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+    compared, version_behind = [], None
+    if opts["compare_to"]:
+        compared, version_behind = _compare_to(opts["compare_to"], settings, version)
     if settings.defaults.get("tag") and Git.is_usable():
         name = _render_tag(settings, settings.known_args.current_version, version)
         if name:
@@ -1005,6 +1097,9 @@ def cmd_check(args, opts, out):
                      "ignore_missing_version)")
         else:
             out.data(f"MISSING  {entry['path']}  ({entry.get('error', 'no ' + str(settings.known_args.current_version))})")
+    if shallow and settings.defaults.get("tag"):
+        out.say("warning: this is a shallow clone, so the tag checks see only the history and "
+                "tags it fetched. In GitHub Actions, check out with fetch-depth: 0.")
     if tag and not tag["exists"]:
         out.say(f"warning: tag {tag['name']} for the current version does not exist.")
     # Only the ones in the way of a bump: a CI clone often has just one branch, so a
@@ -1022,6 +1117,9 @@ def cmd_check(args, opts, out):
         "tag": tag,
         "tag_ahead": tag_ahead,
         "orphan_tags": orphan_tags,
+        "shallow": shallow,
+        "compared_to": compared,
+        "version_behind": version_behind,
     }
     missing = [e["path"] for e in files if not e["found"] and not e["ignored"]]
     if missing:
@@ -1043,6 +1141,17 @@ def cmd_check(args, opts, out):
             hint=f"current_version is behind the last release, so the next bump can collide "
                  f"with a tag that exists. Set current_version and the files to "
                  f"{tag_ahead['version']}, or delete the tag if it was made by mistake.",
+            details=result,
+        )
+    if version_behind:
+        ref, other = version_behind["ref"], version_behind["version"]
+        raise Failure(
+            EXIT_VERSION_NOT_FOUND, "version_behind",
+            f"{ref} is at {other}, ahead of current_version "
+            f"{settings.known_args.current_version}.",
+            hint=f"Builds from here sort below {ref}'s, so a deploy that takes the highest "
+                 f"version (Argo CD Image Updater, Kargo, Flux) skips them. Merge {ref} in "
+                 f"first, or publish this branch's builds under a name of their own.",
             details=result,
         )
     return result
@@ -1194,9 +1303,16 @@ def main(argv=None):
     if not args or args[0] in ("-h", "--help", "help"):
         print(USAGE, file=sys.stdout if args else sys.stderr)
         sys.exit(0 if args else EXIT_USAGE)
+    if args[0] in ("--version", "-V"):
+        out.data(f"bump2v {__version__}")
+        out.result("version", {"version": __version__})
+        sys.exit(0)
 
     command, args = _select_command(args)
     try:
+        if opts["compare_to"] and command != "check":
+            raise Failure(EXIT_USAGE, "usage", "--compare-to works only with `bump2v check`.",
+                          hint="For example: bump2v check --compare-to origin/main")
         if command != "init":  # init writes a config here, for this folder's project
             _enter_config_folder(args, out)
         payload = COMMANDS[command](args, opts, out)

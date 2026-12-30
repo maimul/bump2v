@@ -254,7 +254,7 @@ class TestPlan:
         work, _ = repo
         code, result = _json(monkeypatch, capsys, "plan", "minor")
         assert code == 0
-        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.2"
+        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.3"
         assert (result["current_version"], result["new_version"]) == ("1.0.0", "1.1.0")
         assert result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
         assert result["tag"]["name"] == "v1.1.0"
@@ -793,3 +793,129 @@ class TestPushPreflight:
     def test_no_preflight_when_push_is_off(self, repo, monkeypatch, capsys):
         code, result = _json(monkeypatch, capsys, "plan", "patch", "--no-push")
         assert result["push"]["preflight"] is None
+
+
+# --- 1.13: --version, show --github-output, check --compare-to ---
+
+from bump2v import __version__
+
+
+class TestVersionFlag:
+    def test_version_prints_bump2vs_own_version(self, monkeypatch, capsys):
+        code, out, _ = _cli(monkeypatch, capsys, "--version")
+        assert code == 0 and out == f"bump2v {__version__}\n"
+
+    def test_version_json(self, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "--version")
+        assert code == 0 and result["command"] == "version" and result["version"] == __version__
+
+    def test_version_needs_no_config(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        code, out, _ = _cli(monkeypatch, capsys, "-V")
+        assert code == 0 and out.startswith("bump2v ")
+
+
+def _outputs(path):
+    return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines())
+
+
+class TestShowGithubOutput:
+    def test_show_writes_the_version_tag_and_next_versions(self, repo, tmp_path, monkeypatch, capsys):
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, out, _ = _cli(monkeypatch, capsys, "show", "current_version", "--github-output")
+        assert code == 0 and out == "1.0.0\n"
+        assert _outputs(out_file) == {"version": "1.0.0", "tag_name": "v1.0.0", "next_major": "2.0.0",
+                                      "next_minor": "1.1.0", "next_patch": "1.0.1"}
+
+    def test_show_github_output_without_a_version_fails(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, result = _json(monkeypatch, capsys, "show", "--github-output")
+        assert code == 4 and result["error"]["code"] == "no_current_version"
+        assert not out_file.exists()
+
+
+def _branch_at(work, branch, version):
+    """A branch off HEAD whose config and VERSION are at `version`."""
+    _git(work, "checkout", "-q", "-b", branch)
+    cfg = (work / ".bumpversion.cfg").read_text(encoding="utf-8")
+    old = cfg.split("current_version = ")[1].split("\n")[0]
+    (work / ".bumpversion.cfg").write_text(cfg.replace(f"current_version = {old}",
+                                                        f"current_version = {version}"),
+                                           encoding="utf-8")
+    (work / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    _git(work, "commit", "-qam", f"Bump version: {old} → {version}")
+    _git(work, "checkout", "-q", "-")
+
+
+class TestCompareTo:
+    def test_a_branch_ahead_fails_with_version_behind(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _branch_at(work, "development", "1.3.0")
+        code, result = _json(monkeypatch, capsys, "check", "--compare-to", "development")
+        assert code == 4 and result["error"]["code"] == "version_behind"
+        assert result["version_behind"] == {"ref": "development", "version": "1.3.0"}
+        assert result["compared_to"] == [{"ref": "development", "version": "1.3.0"}]
+
+    def test_the_highest_of_several_refs_is_reported(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _branch_at(work, "a", "1.2.0")
+        _branch_at(work, "b", "1.10.0")   # numerically, not as text
+        code, result = _json(monkeypatch, capsys, "check", "--compare-to", "a", "--compare-to=b")
+        assert code == 4 and result["version_behind"] == {"ref": "b", "version": "1.10.0"}
+
+    def test_a_branch_behind_or_level_passes(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _branch_at(work, "old", "0.9.0")
+        code, result = _json(monkeypatch, capsys, "check", "--compare-to", "old",
+                             "--compare-to", "HEAD")
+        assert code == 0 and result["version_behind"] is None
+        assert [c["version"] for c in result["compared_to"]] == ["0.9.0", "1.0.0"]
+
+    def test_works_with_tagging_off(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        cfg = work / ".bumpversion.cfg"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("tag = True", "tag = False"),
+                       encoding="utf-8")
+        _git(work, "commit", "-qam", "chore: no tags")
+        _branch_at(work, "development", "1.0.1")
+        code, out, err = _cli(monkeypatch, capsys, "check", "--compare-to", "development")
+        assert code == 4 and "development is at 1.0.1, ahead of current_version 1.0.0" in err
+
+    def test_an_unknown_ref_says_how_to_fetch_it(self, repo, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "check", "--compare-to", "origin/nope")
+        assert code == 1 and result["error"]["code"] == "unknown_ref"
+        assert "fetch-depth: 0" in result["error"]["hint"]
+
+    def test_without_compare_to_nothing_is_compared(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _branch_at(work, "development", "9.0.0")
+        code, result = _json(monkeypatch, capsys, "check")
+        assert code == 0 and result["compared_to"] == [] and result["version_behind"] is None
+
+    def test_only_check_takes_compare_to(self, repo, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "plan", "patch", "--compare-to", "main")
+        assert code == 2 and "only with `bump2v check`" in result["error"]["message"]
+
+    def test_compare_to_needs_a_value(self, repo, monkeypatch, capsys):
+        code, _, err = _cli(monkeypatch, capsys, "check", "--compare-to")
+        assert code == 2 and "--compare-to needs a branch or commit" in err
+
+
+class TestShallowClone:
+    def test_check_warns_in_a_shallow_clone(self, repo, tmp_path, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "push", "-q", "--tags")
+        shallow = tmp_path / "shallow"
+        _git(tmp_path, "clone", "-q", "--depth", "1", remote.as_uri(), str(shallow))
+        monkeypatch.chdir(shallow)
+        code, out, err = _cli(monkeypatch, capsys, "check")
+        assert code == 0 and "shallow clone" in err and "fetch-depth: 0" in err
+        code, result = _json(monkeypatch, capsys, "check")
+        assert result["shallow"] is True
+
+    def test_a_full_clone_does_not_warn(self, repo, monkeypatch, capsys):
+        code, out, err = _cli(monkeypatch, capsys, "check")
+        assert code == 0 and "shallow" not in err
