@@ -11,6 +11,8 @@ bump2v plan patch         # shows the new version, the files, the commit and the
 bump2v patch              # 1.0.0 → 1.0.1 in every file, then commits, tags and pushes
 ```
 
+![In a small Node project, bump2v init writes the config, bump2v plan auto shows the release a feat commit calls for, and bump2v auto takes package.json from 1.4.2 to 1.5.0, commits, tags and pushes](https://raw.githubusercontent.com/maimul/bump2v/main/docs/demo/demo.gif)
+
 Requires Python 3.11 or newer (older Pythons get 1.6.x). No other dependencies.
 
 Guides for each stack and CI, and for AI coding agents: **https://maimul.github.io/bump2v/**

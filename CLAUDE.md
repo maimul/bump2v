@@ -45,6 +45,7 @@ tests/                  # pytest suite (see Tests below)
 docs/
   ROADMAP.md            # Where the project is going and why
   research/             # Research notes behind the roadmap (sourced, dated)
+  demo/                 # The README demo GIF and the VHS tape that records it (vhs docs/demo/demo.tape)
 README.md               # The README on GitHub and the PyPI description (PyPI stopped rendering .rst in Dec 2026)
 TRACKER.md              # Working board: what is in progress, next, blocked, done
 AGENTS.md               # Pointer for Codex and other agents to this file and TRACKER.md
