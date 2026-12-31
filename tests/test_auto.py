@@ -1211,3 +1211,253 @@ class TestTagOnly:
         code, result = _json(monkeypatch, capsys, "--tag-only")
         assert code == 5 and result["error"]["code"] == "tag_exists"
         assert "git push origin refs/tags/v1.0.1" in result["error"]["hint"]
+
+
+# --- releasing through a pull request (--pr) ---
+
+import http.server
+import threading
+
+
+class _FakeGitHub:
+    """The three pull request endpoints bump2v calls, kept in memory."""
+
+    def __init__(self):
+        self.pulls, self.requests, self.fail = [], [], None
+
+    def handler(self):
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, data):
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _record(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(length) or b"null") if length else None
+                fake.requests.append((self.command, self.path, data, self.headers.get("Authorization")))
+                return data
+
+            def do_GET(self):
+                self._record()
+                self._send(200, [p for p in fake.pulls if p["state"] == "open"])
+
+            def do_POST(self):
+                data = self._record()
+                if fake.fail:
+                    return self._send(*fake.fail)
+                pull = {"number": len(fake.pulls) + 1, "state": "open", **data}
+                pull["html_url"] = f"https://github.example/o/r/pull/{pull['number']}"
+                fake.pulls.append(pull)
+                self._send(201, pull)
+
+            def do_PATCH(self):
+                data = self._record()
+                pull = fake.pulls[int(self.path.rsplit("/", 1)[1]) - 1]
+                pull.update(data)
+                self._send(200, pull)
+
+        return Handler
+
+
+@pytest.fixture
+def github(monkeypatch):
+    fake = _FakeGitHub()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), fake.handler())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("GITHUB_API_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("BUMP2V_HOST", "github")   # the test remote is a local path
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_TOKEN", "a-test-token")
+    monkeypatch.setenv("NO_PROXY", "*")
+    yield fake
+    server.shutdown()
+    server.server_close()
+
+
+def _merged_feature(work, name="feature.txt", message="feat: a feature"):
+    if not _git(work, "tag", "--list", "v1.0.0"):   # released at 1.0.0, so auto has a start
+        _git(work, "tag", "v1.0.0")
+        _git(work, "push", "-q", "origin", "v1.0.0")
+    _commit(work, name, message)
+    _git(work, "push", "-q")
+
+
+def _merge_release_pull_request(tmp_path, remote, how):
+    other = tmp_path / f"merger-{how}"
+    _git(tmp_path, "clone", "-q", str(remote), str(other))
+    _git(other, "config", "user.name", "Maintainer")
+    _git(other, "config", "user.email", "maintainer@example.com")
+    _git(other, "fetch", "-q", "origin", "bump2v/release-main")
+    if how == "squash":
+        _git(other, "merge", "-q", "--squash", "origin/bump2v/release-main")
+        _git(other, "commit", "-q", "-m", "Bump version: 1.0.0 → 1.1.0 (#1)")
+    elif how == "merge":
+        _git(other, "merge", "-q", "--no-ff", "-m", "Merge pull request #1 from o/bump2v/release-main",
+             "origin/bump2v/release-main")
+    else:  # rebase: the version commit lands as it is
+        _git(other, "merge", "-q", "--ff-only", "origin/bump2v/release-main")
+    _git(other, "push", "-q", "origin", "main")
+    return _git(other, "rev-parse", "HEAD")
+
+
+class TestPullRequestMode:
+    def test_proposes_the_release_in_a_pull_request(self, ci_repo, github, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        remote_main = _git(remote, "rev-parse", "main")
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")
+        assert code == 0 and result["mode"] == "pull_request"
+        assert result["pull_request"]["url"] == "https://github.example/o/r/pull/1"
+        assert result["pull_request"]["created"] and result["new_version"] == "1.1.0"
+        assert _git(remote, "rev-parse", "main") == remote_main          # main untouched
+        assert _git(remote, "tag", "--list") == "v1.0.0"                  # tagged after the merge
+        assert _git(remote, "log", "-1", "--format=%s", "bump2v/release-main") == "Bump version: 1.0.0 → 1.1.0"
+        assert _git(remote, "rev-parse", "bump2v/release-main~1") == remote_main
+        assert _git(work, "symbolic-ref", "--short", "HEAD") == "main"
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        method, path, data, auth = github.requests[-1]
+        assert (method, path) == ("POST", "/repos/o/r/pulls") and auth == "Bearer a-test-token"
+        assert data["head"] == "bump2v/release-main" and data["base"] == "main"
+        assert data["title"] == "Bump version: 1.0.0 → 1.1.0" and "feat: a feature (minor)" in data["body"]
+
+    def test_more_changes_update_the_same_pull_request(self, ci_repo, github, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        assert _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")[0] == 0
+        _merged_feature(work, "breaking.txt", "feat!: a breaking change")
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")
+        assert code == 0 and not result["pull_request"]["created"] and result["new_version"] == "2.0.0"
+        assert [r[0] for r in github.requests].count("POST") == 1 and github.requests[-1][0] == "PATCH"
+        assert github.pulls[0]["title"] == "Bump version: 1.0.0 → 2.0.0"
+        assert _git(remote, "rev-parse", "bump2v/release-main~1") == _git(remote, "rev-parse", "main")
+
+    @pytest.mark.parametrize("how", ["squash", "merge", "rebase"])
+    def test_merging_the_pull_request_is_the_release(self, ci_repo, github, tmp_path, monkeypatch, capsys, how):
+        work, remote = ci_repo
+        _merged_feature(work)
+        assert _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")[0] == 0
+        merged = _merge_release_pull_request(tmp_path, remote, how)
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync", "--github-output")
+        assert code == 0 and result["released"]["tag"] == "v1.1.0" and result["pull_request"] is None
+        assert _git(remote, "rev-parse", "v1.1.0^{commit}") == merged
+        outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+        assert outputs["bumped"] == "true" and outputs["tag"] == "v1.1.0" and outputs["sha"] == merged
+        assert (outputs["version"], outputs["previous_version"]) == ("1.1.0", "1.0.0")
+        code, _ = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")
+        assert code == 7   # released, and nothing new since
+
+    def test_a_feature_after_the_merge_is_proposed_next(self, ci_repo, github, tmp_path, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        assert _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")[0] == 0
+        _merge_release_pull_request(tmp_path, remote, "squash")
+        github.pulls[0]["state"] = "closed"   # GitHub closes a pull request when it's merged
+        _git(work, "pull", "-q")
+        _merged_feature(work, "fix.txt", "fix: after the release")
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")
+        assert code == 0 and result["released"]["tag"] == "v1.1.0" and result["new_version"] == "1.1.1"
+        assert len(github.pulls) == 2
+
+    def test_nothing_to_release(self, ci_repo, github, tmp_path, monkeypatch, capsys):
+        work, _ = ci_repo
+        _git(work, "tag", "v1.0.0")
+        _git(work, "push", "-q", "--tags")
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, _ = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync", "--github-output")
+        assert code == 7 and github.requests == []
+        assert "bumped=false" in out_file.read_text(encoding="utf-8")
+
+    def test_a_refused_pull_request_says_how_to_allow_it(self, ci_repo, github, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        github.fail = (403, {"message": "GitHub Actions is not permitted to create or approve pull requests."})
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 1 and result["error"]["code"] == "pull_request_failed"
+        assert "Allow GitHub Actions to create and approve pull requests" in result["error"]["hint"]
+        assert _git(remote, "branch", "--list", "bump2v/release-main") != ""
+
+    def test_without_a_known_host_the_branch_is_pushed(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        code, out, err = _cli(monkeypatch, capsys, "release", "patch", "--pr", "--json")
+        assert code == 0 and "Open a pull request from bump2v/release-main into main" in err
+        assert _git(remote, "log", "-1", "--format=%s", "bump2v/release-main") == "Bump version: 1.0.0 → 1.0.1"
+
+    def test_gitlab_gets_push_options(self, ci_repo, tmp_path, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        _git(remote, "config", "receive.advertisePushOptions", "true")
+        seen = (tmp_path / "options").as_posix()
+        _hook(remote, f'i=0; while [ "$i" -lt "${{GIT_PUSH_OPTION_COUNT:-0}}" ]; do '
+                      f'eval "echo \\$GIT_PUSH_OPTION_$i" >> "{seen}"; i=$((i+1)); done\nexit 0\n')
+        monkeypatch.setenv("BUMP2V_HOST", "gitlab")
+        code, _ = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 0
+        options = (tmp_path / "options").read_text(encoding="utf-8").splitlines()
+        assert "merge_request.create" in options and "merge_request.target=main" in options
+        assert "merge_request.title=Bump version: 1.0.0 → 1.1.0" in options
+
+    def test_the_commit_leaves_out_skip_ci(self, ci_repo, monkeypatch, capsys):
+        # A merge that carries [skip ci] would start no pipeline to tag the release.
+        work, remote = ci_repo
+        _config_line(work, "message = Version Updated: {current_version} → {new_version} [skip ci]")
+        _git(work, "push", "-q")
+        code, _ = _json(monkeypatch, capsys, "release", "patch", "--pr")
+        assert code == 0
+        assert _git(remote, "log", "-1", "--format=%s", "bump2v/release-main") == "Version Updated: 1.0.0 → 1.0.1"
+
+    def test_the_config_can_turn_it_on(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _config_line(work, "pull_request = True")
+        _git(work, "push", "-q")
+        remote_main = _git(remote, "rev-parse", "main")
+        code, result = _json(monkeypatch, capsys, "patch")
+        assert code == 0 and result["mode"] == "pull_request"
+        assert _git(remote, "rev-parse", "main") == remote_main
+        code, result = _json(monkeypatch, capsys, "patch", "--dry-run")
+        assert code == 0 and result["dry_run"]
+
+    def test_plan_previews_it_and_changes_nothing(self, ci_repo, github, tmp_path, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        refs = _git(remote, "for-each-ref")
+        code, out, _ = _cli(monkeypatch, capsys, "plan", "auto", "--pr")
+        assert code == 0 and "push:   bump2v/release-main, in a pull request into main" in out
+        assert "tag:    v1.1.0 (once the pull request is merged)" in out
+        assert _git(remote, "for-each-ref") == refs and github.requests == []
+        assert _json(monkeypatch, capsys, "release", "auto", "--pr")[0] == 0
+        merged = _merge_release_pull_request(tmp_path, remote, "squash")
+        _git(work, "pull", "-q")
+        code, result = _json(monkeypatch, capsys, "plan", "auto", "--pr")
+        assert code == 0 and result["released"]["sha"] == merged and result["pull_request"] is None
+        _merged_feature(work, "fix.txt", "fix: after the merge")
+        code, result = _json(monkeypatch, capsys, "plan", "auto", "--pr")
+        assert code == 0 and result["new_version"] == "1.1.1"
+        assert result["auto"]["since"] == merged and len(result["auto"]["commits"]) == 1
+
+    def test_no_push_is_a_usage_error(self, ci_repo, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--pr", "--no-push")
+        assert code == 2 and result["error"]["code"] == "usage"
+
+
+class TestVersionCommitSubjects:
+    @pytest.mark.parametrize("subject", [
+        "Version Updated: 1.2.3 → 1.3.0 [skip ci]",
+        "Version Updated: 1.2.3 → 1.3.0",
+        "Version Updated: 1.2.3 → 1.3.0 (#12)",
+    ])
+    def test_squash_suffix_and_skip_marker(self, subject):
+        regex = bump2v_main._template_regex("Version Updated: {current_version} → {new_version} [skip ci]")
+        assert regex.match(bump2v_main._normalize_subject(subject))

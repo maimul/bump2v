@@ -156,10 +156,22 @@ def _template_glob(template):
     return _PLACEHOLDER.sub("*", template)
 
 
+# CI skip markers. A release pull request's commit leaves them out (a merge that carries one
+# would start no pipeline to tag the release), so subjects are compared without them.
+_SKIP_MARKER = re.compile(r"\s*\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
+# GitHub's squash merge appends the pull request number: "Version Updated: 1.2 → 1.3 (#12)".
+_PR_NUMBER = re.compile(r"\s+\(#\d+\)$")
+
+
 def _template_regex(template):
-    """A commit message template -> a regex for the subjects it makes."""
-    parts = _PLACEHOLDER.split(template)
+    """A commit message template -> a regex for the subjects it makes (match it against
+    _normalize_subject(subject))."""
+    parts = _PLACEHOLDER.split(_SKIP_MARKER.sub("", template).strip())
     return re.compile("^" + ".+?".join(re.escape(part) for part in parts) + "$")
+
+
+def _normalize_subject(subject):
+    return _PR_NUMBER.sub("", _SKIP_MARKER.sub("", subject).strip())
 
 
 def _last_release(config):
@@ -182,7 +194,7 @@ def _last_release(config):
     subject = _template_regex(message.strip().splitlines()[0])
     for line in _git("log", "--format=%H%x00%s").stdout.splitlines():
         sha, _, commit_subject = line.partition("\x00")
-        if subject.match(commit_subject):
+        if subject.match(_normalize_subject(commit_subject)):
             return sha, f"the last version commit ({sha[:7]})"
     return None, None
 
@@ -209,7 +221,7 @@ def _unshallow(out, why):
     return True
 
 
-def _detect_bump_level(args=(), out=None):
+def _detect_bump_level(args=(), out=None, since_commit=None):
     """
     Analyze git commits since the last release using Conventional Commits.
 
@@ -219,7 +231,10 @@ def _detect_bump_level(args=(), out=None):
     or when a shallow clone hides the last release.
     """
     config = _light_config(list(args))
-    since, label = _last_release(config)
+    if since_commit:  # a merged release pull request that isn't tagged yet
+        since, label = since_commit, f"the merged release ({since_commit[:7]})"
+    else:
+        since, label = _last_release(config)
     if since is None and _unshallow(out, "to find the last release"):
         since, label = _last_release(config)
     if since is None:
@@ -290,13 +305,14 @@ _OWN_FLAGS = {
     "--no-push": ("push", False),
     "--sync": ("sync", True),
     "--github-output": ("github_output", True),
+    "--pr": ("pr", True),
 }
 
 
 def _own_flags(argv):
     """Take bump2v's own flags out of argv; the rest goes to the bumpversion core."""
     opts = {"json": False, "push": None, "sync": False, "github_output": False, "retry": 0,
-            "compare_to": []}
+            "compare_to": [], "pr": False}
     rest = []
     argv = list(argv)
     while argv:
@@ -383,11 +399,11 @@ def _select_command(args):
 
 # --- shared steps ------------------------------------------------------------
 
-def _resolve_auto(args, out):
+def _resolve_auto(args, out, since_commit=None):
     """Replace a positional `auto` with the level Conventional Commits point to."""
     for i in _positional_indexes(args):
         if args[i] == "auto":
-            auto = _detect_bump_level(args, out)
+            auto = _detect_bump_level(args, out, since_commit)
             _report_auto(out, auto)
             return args[:i] + [auto["level"]] + args[i + 1:], auto
         break
@@ -464,7 +480,7 @@ def _version_commit_regex(args):
     return _template_regex(message.strip().splitlines()[0])
 
 
-def _sync(out, args):
+def _sync(out, args, allow_released=False):
     """Fast-forward the checked-out branch to its remote tip before bumping.
 
     In CI the checkout is the commit that triggered the run; when runs overlap, the
@@ -510,7 +526,7 @@ def _sync(out, args):
         # else: local commits the remote doesn't have yet; they go out with this release.
 
     subject = _git("log", "-1", "--format=%s").stdout.strip()
-    if _version_commit_regex(args).match(subject):
+    if not allow_released and _version_commit_regex(args).match(_normalize_subject(subject)):
         missing = _missing_release_tag(args, remote)
         if missing:
             name, version, local = missing
@@ -764,12 +780,37 @@ def _guard_version_commit():
 
 
 def cmd_plan(args, opts, out):
-    args, auto = _resolve_auto(args, out)
-    plan = _core_call(core.compute_plan, args)
+    pr_mode = opts["pr"] or _config_bool(_light_config(args), "pull_request")
+    merged = _merged_release(args) if pr_mode and Git.is_usable() else None
+    if merged:
+        out.data(f"release: {merged[1]} is merged; the next release run tags {merged[3][:7]} as {merged[0]}")
+    try:
+        args, auto = _resolve_auto(args, out, merged[3] if merged else None)
+    except Failure as failure:
+        if not merged or failure.exit_code != EXIT_NOTHING_TO_RELEASE:
+            raise
+        out.data("pull request: none; nothing new since the merged release")
+        return {"dry_run": True, "mode": "pull_request", "pull_request": None,
+                "released": {"tag": merged[0], "version": merged[1],
+                             "previous_version": merged[2], "sha": merged[3]}}
+    plan = _core_call(core.compute_plan, [*args, "--no-tag"] if pr_mode else args)
     _check_tag_is_free(plan)
     push = _push_enabled(plan, opts)
     payload = _payload(plan, _first_positional(args), auto, push)
     payload["dry_run"] = True
+    if pr_mode:
+        from bump2v.pullrequest import RELEASE_BRANCH
+        branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+        target = _push_target(branch) if branch else None
+        base = target.branch if isinstance(target, _Target) else branch or None
+        tag_name = _render_tag(plan, plan.args.new_version, None) \
+            if _config_bool(_light_config(args), "tag") else None
+        payload["mode"] = "pull_request"
+        payload["pull_request"] = {"branch": RELEASE_BRANCH.format(base=base) if base else None,
+                                   "base": base}
+        payload["released"] = ({"tag": merged[0], "version": merged[1], "previous_version": merged[2],
+                                "sha": merged[3]} if merged else None)
+        payload["tag"] = {"enabled": bool(tag_name), "name": tag_name, "created": False}
 
     part = payload["part"] or "--new-version"
     out.data(f"{payload['current_version']} → {payload['new_version']}  ({part})")
@@ -784,9 +825,15 @@ def cmd_plan(args, opts, out):
         preflight = _push_preflight()
     payload["push"]["preflight"] = preflight
     out.data(f"commit: {commit['message'] if commit['enabled'] else 'no'}")
-    out.data(f"tag:    {tag['name'] if tag['enabled'] else 'no'}")
-    out.data(f"push:   {'yes' if push and commit['enabled'] else 'no'}"
-             + (" (checked)" if preflight and preflight["ok"] else ""))
+    if pr_mode:
+        pull = payload["pull_request"]
+        out.data(f"tag:    {tag['name'] + ' (once the pull request is merged)' if tag['enabled'] else 'no'}")
+        out.data(f"push:   {pull['branch']}, in a pull request into {pull['base']}"
+                 + (" (checked)" if preflight and preflight["ok"] else ""))
+    else:
+        out.data(f"tag:    {tag['name'] if tag['enabled'] else 'no'}")
+        out.data(f"push:   {'yes' if push and commit['enabled'] else 'no'}"
+                 + (" (checked)" if preflight and preflight["ok"] else ""))
     if preflight and not preflight["ok"]:
         out.say(f"warning: push: {preflight['message']}")
     _warn_multiple_matches(plan, out)
@@ -794,6 +841,15 @@ def cmd_plan(args, opts, out):
 
 
 def cmd_bump(args, opts, out):
+    by_config = (_config_bool(_light_config(args), "pull_request") and opts["push"] is not False
+                 and "--dry-run" not in args)
+    if (opts["pr"] or by_config) and "--tag-only" not in args:
+        try:
+            return _release_pull_request(args, opts, out)
+        except Failure as failure:
+            if opts["github_output"] and failure.exit_code == EXIT_NOTHING_TO_RELEASE:
+                _pull_request_outputs(out, opts, None, None, args)
+            raise
     if "--tag-only" in args:
         push = opts["push"] is not False
         _guard_tag_only(args)
@@ -1663,6 +1719,249 @@ def cmd_init(args, opts, out):
         out.say(f"Added a Releasing section to {target}." if added
                 else f"{target} already has a Releasing section; left as it is.")
     return result
+
+
+# --- releasing through a pull request (--pr, pull_request = True) ---------------
+
+def _config_bool(config, name, default=False):
+    value = config.get(name)
+    if value is None:
+        return default
+    return configparser.RawConfigParser.BOOLEAN_STATES.get(str(value).strip().lower(), default)
+
+
+def _config_path(args):
+    explicit = None
+    for i, arg in enumerate(args):
+        if arg == "--config-file" and i + 1 < len(args):
+            explicit = args[i + 1]
+        elif arg.startswith("--config-file="):
+            explicit = arg.partition("=")[2]
+    return core._determine_config_file(explicit)
+
+
+def _version_or_none(ref, config_file):
+    try:
+        return _version_at(ref, config_file)
+    except Failure:
+        return None
+
+
+def _merged_release(args):
+    """A release whose tag isn't on the remote yet: (tag, version, previous version, commit),
+    or None. Merging a release pull request leaves one; so does a push that landed the
+    version commit but not its tag. The commit is the one on this branch's first-parent
+    history where current_version changed to what it is now (a squash, merge or rebase)."""
+    config = _light_config(args)
+    current = config.get("current_version")
+    template = config.get("tag_name", "v{new_version}")
+    if not _config_bool(config, "tag") or not current or _PLACEHOLDER.findall(template) != ["{new_version}"]:
+        return None
+    current = str(current)
+    name = template.replace("{new_version}", current)
+    remote = _default_remote()
+    listed = _git("ls-remote", "--tags", remote, f"refs/tags/{name}") if remote else None
+    if listed is not None and listed.returncode == 0:
+        if listed.stdout.strip():
+            return None
+    elif _git("rev-parse", "-q", "--verify", f"refs/tags/{name}").returncode == 0:
+        return None  # the remote can't be asked; this clone has the tag
+    config_file = _config_path(args)
+    path = os.path.relpath(config_file).replace(os.sep, "/")
+    for sha in _git("rev-list", "--first-parent", "--max-count=500", "HEAD", "--", path).stdout.split():
+        if _version_or_none(sha, config_file) != current:
+            return None
+        parents = _git("rev-list", "--parents", "-n", "1", sha).stdout.split()[1:]
+        previous = _version_or_none(parents[0], config_file) if parents else None
+        if previous != current:
+            return (name, current, previous, sha) if previous else None
+    return None
+
+
+def _tag_merged_release(out, args, found, remote):
+    name, version, previous, sha = found
+    config = _light_config(args)
+    existing = _git("rev-parse", "-q", "--verify", f"refs/tags/{name}^{{commit}}")
+    if existing.returncode == 0:
+        if existing.stdout.strip() != sha:
+            raise Failure(EXIT_TAG_EXISTS, "tag_exists",
+                          f"Tag {name} is in this clone, but on another commit than the release.",
+                          hint=f"Look at it (git show {name}) and delete it if it's a leftover.")
+    else:
+        _ensure_ci_identity()
+        template = config.get("tag_message", "Bump version: {current_version} → {new_version}")
+        try:
+            message = str(template).format(**{**_base_context(), "current_version": previous,
+                                              "new_version": version})
+        except (KeyError, IndexError, ValueError):
+            message = name
+        command = ["git", "tag"] + (["--sign"] if _config_bool(config, "sign_tags") else [])
+        command += (["--message", message] if message else []) + [name, sha]
+        tagged = _git(*command[1:])
+        if tagged.returncode != 0:
+            raise Failure(EXIT_ERROR, "git_failed", f"git tag {name} failed: {tagged.stderr.strip()}")
+    push, reason, said = _run_push(out, ["git", "push", remote, f"refs/tags/{name}"])
+    if push.returncode != 0:
+        raise Failure(EXIT_PUSH_FAILED, "push_failed",
+                      f"The release {version} is merged, but its tag {name} couldn't be pushed ({said}).",
+                      hint=f"Fix what git reported (a tag rule, permissions), then run bump2v again, "
+                           f"or push it: git push {remote} refs/tags/{name}",
+                      retryable=reason == "unreachable", reason=reason)
+    out.say(f"Released {version}: tagged the merged release ({sha[:7]}) as {name} and pushed it.")
+    return {"version": version, "previous_version": previous, "tag": name, "sha": sha}
+
+
+def _pr_body(auto, plan, base, tag_name):
+    lines = [f"This pull request releases **{plan.args.new_version}** "
+             f"(from {plan.args.current_version}). Merging it is the release: the next bump2v run "
+             f"on `{base}` tags it" + (f" `{tag_name}`." if tag_name else "."), ""]
+    if auto and auto.get("commits"):
+        since = auto["since"]
+        shown = since if since and not re.fullmatch(r"[0-9a-f]{40}", since) else "the last release"
+        lines += [f"Changes since {shown}:", ""]
+        lines += [f"- {c['subject']}" + (f" ({c['level']})" if c["level"] else "") for c in auto["commits"]]
+        lines.append("")
+    lines.append(f"bump2v updates this pull request when more changes land on `{base}`, so "
+                 "changes pushed to its branch are replaced.")
+    return "\n".join(lines)
+
+
+def _propose_release(out, args, auto, base, branch, target):
+    """Commit the bump on bump2v/release-<base>, push it, and open or update the pull request."""
+    from bump2v import pullrequest
+
+    release_branch = pullrequest.RELEASE_BRANCH.format(base=base)
+    config = _light_config(args)
+    message = _SKIP_MARKER.sub("", str(config.get("message", "Bump version: {current_version} → {new_version}"))).strip()
+    core_args = [*args, "--no-tag", "--message", message]
+    plan = _core_call(core.compute_plan, core_args)
+    if plan.vcs is not Git or not plan.args.commit:
+        raise Failure(EXIT_USAGE, "usage", "--pr needs git and commit = True: the pull request "
+                      "carries the version commit.")
+    _ensure_ci_identity()
+    remote_url = _git("remote", "get-url", target.remote).stdout.strip()
+    lease = _git("ls-remote", "--heads", target.remote, f"refs/heads/{release_branch}")
+    expected = lease.stdout.split()[0] if lease.returncode == 0 and lease.stdout.strip() else ""
+    if _git("checkout", "-q", "-B", release_branch).returncode != 0:
+        raise Failure(EXIT_ERROR, "git_failed", f"Could not create the branch {release_branch}.")
+    try:
+        _core_call(core.apply_plan, plan)
+        title = plan.commit_message().strip().splitlines()[0]
+        host = pullrequest.host(remote_url)
+        options = pullrequest.gitlab_push_options(base, title) if host == "gitlab" else []
+        push, reason, said = _run_push(out, [
+            "git", "push", f"--force-with-lease=refs/heads/{release_branch}:{expected}", *options,
+            target.remote, f"HEAD:refs/heads/{release_branch}"])
+        if push.returncode != 0:
+            if reason == "remote_ahead" or "stale info" in push.stderr:
+                raise Failure(EXIT_PUSH_FAILED, "push_rejected",
+                              f"Another run updated {release_branch} first.",
+                              hint="Run again with --sync (or --retry 3 in CI).",
+                              retryable=True, reason="remote_ahead")
+            raise Failure(EXIT_PUSH_FAILED, "push_failed",
+                          f"Couldn't push {release_branch} to {target.remote} ({said}).",
+                          hint="The release branch needs the same push rights as any other branch.",
+                          retryable=reason == "unreachable", reason=reason)
+        sha = _git("rev-parse", "HEAD").stdout.strip()
+    finally:
+        _git("checkout", "-q", branch)
+    out.say(f"Pushed {release_branch} with the version commit for {plan.args.new_version}.")
+    pull = {"branch": release_branch, "base": base, "version": plan.args.new_version,
+            "sha": sha, "url": None, "number": None, "created": None, "opened": False}
+    if host == "github":
+        tag_name = plan.tag_name() if _config_bool(config, "tag") else None
+        try:
+            pull.update(pullrequest.open_github(remote_url, release_branch, base, title,
+                                                _pr_body(auto, plan, base, tag_name)), opened=True)
+        except pullrequest.HostError as e:
+            raise Failure(EXIT_ERROR, "pull_request_failed", e.message, hint=e.hint) from e
+        out.say(("Opened" if pull["created"] else "Updated") + f" the release pull request: {pull['url']}")
+    elif host == "gitlab":
+        pull["opened"] = True
+        out.say(f"GitLab opens (or keeps) the merge request from {release_branch} into {base}.")
+    else:
+        out.say(f"Open a pull request from {release_branch} into {base}; merging it is the release.")
+    return plan, pull
+
+
+def _release_pull_request(args, opts, out):
+    """`release <part> --pr`: tag a release pull request that was merged, then propose the
+    next release in a pull request of its own. Never pushes to the base branch."""
+    if opts["push"] is False:
+        raise Failure(EXIT_USAGE, "usage", "--pr pushes a release branch, so it can't go with --no-push.")
+    if "--dry-run" in args:
+        raise Failure(EXIT_USAGE, "usage", "--pr with --dry-run: preview it with `bump2v plan <part> --pr`.")
+    sync = opts["sync"] or opts["retry"] > 0
+    _attach_ci_branch(out)
+    target = _require_push_target(True)
+    branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if branch.startswith("bump2v/release-"):
+        raise Failure(EXIT_USAGE, "usage", f"{branch} is a release branch; run --pr on the branch "
+                      "it releases into.")
+    attempts = 1 + opts["retry"]
+    done = {"released": None}  # a release tagged by an earlier attempt of this run
+    for attempt in range(1, attempts + 1):
+        try:
+            return _pull_request_once(args, opts, out, sync, branch, target, attempt, done)
+        except Failure as failure:
+            if not sync or attempt == attempts or not (
+                    failure.code == "push_rejected" or failure.reason == "unreachable"):
+                raise
+            out.say(f"Another change reached the remote first; retrying ({attempt}/{attempts - 1}).")
+            time.sleep(2 * attempt)
+
+
+def _pull_request_once(args, opts, out, sync, branch, target, attempt, done):
+    if sync:
+        _sync(out, args, allow_released=True)
+    _unshallow(out, "to find the last release")
+    found = _merged_release(args)
+    if found:
+        done["released"] = _tag_merged_release(out, args, found, target.remote)
+    released = done["released"]
+
+    try:
+        auto = _detect_bump_level(args, out)
+    except Failure as failure:
+        if failure.exit_code != EXIT_NOTHING_TO_RELEASE:
+            raise
+        auto = None
+    part = _first_positional(args)
+    if auto is None:
+        if not released:
+            raise Failure(EXIT_NOTHING_TO_RELEASE, "nothing_to_release",
+                          "No commits since the last release, so there is nothing to propose.")
+        payload = {"mode": "pull_request", "released": released, "pull_request": None,
+                   "current_version": released["version"], "new_version": None, "attempts": attempt}
+        _pull_request_outputs(out, opts, released, None, args)
+        return payload
+    if part == "auto":
+        _report_auto(out, auto)
+        args = [auto["level"] if a == "auto" else a for a in args]
+    plan, pull = _propose_release(out, args, auto if part == "auto" else None, target.branch,
+                                  branch, target)
+    payload = _payload(plan, _first_positional(args), auto if part == "auto" else None, True)
+    payload.update(mode="pull_request", released=released, pull_request=pull, attempts=attempt)
+    payload["commit"]["sha"] = pull["sha"]
+    payload["push"]["pushed"] = True
+    _pull_request_outputs(out, opts, released, pull, args)
+    return payload
+
+
+def _pull_request_outputs(out, opts, released, pull, args):
+    if not opts["github_output"]:
+        return
+    current = str(_light_config(args).get("current_version") or "")
+    head = _git("rev-parse", "HEAD").stdout.strip()
+    _write_github_output(out, {
+        "version": released["version"] if released else current,
+        "previous_version": released["previous_version"] if released else current,
+        "tag": released["tag"] if released else "",
+        "sha": released["sha"] if released else head,
+        "bumped": bool(released), "pushed": bool(released),
+        "pull_request": (pull or {}).get("url") or "",
+        "proposed_version": (pull or {}).get("version") or "",
+    })
 
 
 COMMANDS = {

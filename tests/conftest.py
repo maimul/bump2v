@@ -1,7 +1,7 @@
 import pytest
 
-# The variables CI systems use to name the branch, pull request or tag of a run. bump2v
-# reads them to put a detached CI checkout back on its branch; this suite's own CI sets
+# The variables CI systems use to name the branch, pull request or tag of a run, and the
+# host and token for a release pull request. bump2v reads them; this suite's own CI sets
 # some of them, so every test starts without them and sets the ones it needs.
 CI_BRANCH_VARIABLES = (
     "BUMP2V_BRANCH", "GITHUB_REF_TYPE", "GITHUB_REF_NAME", "GITHUB_HEAD_REF",
@@ -12,6 +12,9 @@ CI_BRANCH_VARIABLES = (
     "BUILDKITE", "BUILDKITE_BRANCH", "BUILDKITE_TAG", "BUILDKITE_PULL_REQUEST",
     "TRAVIS_BRANCH", "TRAVIS_TAG", "TRAVIS_PULL_REQUEST", "DRONE_BRANCH", "DRONE_TAG",
     "DRONE_PULL_REQUEST",
+    # Which host to open a release pull request on, and with what token.
+    "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_API_URL", "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_CI",
+    "GITHUB_SERVER_URL", "CI_SERVER_HOST", "BUMP2V_HOST",
 )
 
 
