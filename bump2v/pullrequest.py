@@ -67,19 +67,39 @@ def github_repo(remote_url):
     return "/".join(parts[-2:]) if len(parts) >= 2 else None
 
 
+def github_api(remote_url):
+    """The API for the remote's host, so the token only ever goes to that host:
+    api.github.com, api.<name>.ghe.com, or GITHUB_API_URL (GitHub Actions sets it, and it
+    names a GitHub Enterprise Server) unless that belongs to another server."""
+    name = _host_name(remote_url)
+    configured = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+    server = _host_name(os.environ.get("GITHUB_SERVER_URL", ""))
+    if configured and (not name or not server or name == server):
+        return configured
+    if name == "github.com":
+        return "https://api.github.com"
+    if name.endswith(".ghe.com"):
+        return f"https://api.{name}"
+    raise HostError(f"Can't tell which GitHub API serves {name or remote_url}, so the token "
+                    "isn't sent anywhere.",
+                    hint="Set GITHUB_API_URL to its API (for GitHub Enterprise Server: "
+                         "https://<host>/api/v3).")
+
+
 def gitlab_push_options(base, title):
     """The push options that make GitLab open (or keep) the merge request."""
     return ["-o", "merge_request.create", "-o", f"merge_request.target={base}",
             "-o", f"merge_request.title={title}", "-o", "merge_request.remove_source_branch"]
 
 
-def _token():
+def _token(hostname=""):
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         if os.environ.get(name):
             return os.environ[name]
     if shutil.which("gh"):
-        gh = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True,
-                            encoding="utf-8", errors="replace")
+        # gh's login for the remote's host, never another host's.
+        gh = subprocess.run(["gh", "auth", "token"] + (["--hostname", hostname] if hostname else []),
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         if gh.returncode == 0 and gh.stdout.strip():
             return gh.stdout.strip()
     return None
@@ -127,13 +147,13 @@ def open_github(remote_url, head, base, title, body):
     if not repo:
         raise HostError(f"Can't tell the GitHub repository from the remote URL ({remote_url}).",
                         hint="Set GITHUB_REPOSITORY=owner/repo.")
-    token = _token()
+    api = github_api(remote_url)
+    token = _token(_host_name(remote_url))
     if not token:
         raise HostError(
             "No GitHub token, so the pull request can't be opened (the release branch is pushed).",
             hint="Set GITHUB_TOKEN or GH_TOKEN (in GitHub Actions: GITHUB_TOKEN: "
                  "${{ github.token }}), or sign in with `gh auth login`.")
-    api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
     owner = repo.split("/")[0]
     query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{head}", "base": base})
     existing = _request("GET", f"{api}/repos/{repo}/pulls?{query}", token) or []

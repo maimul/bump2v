@@ -348,8 +348,10 @@ Outside GitHub Actions: `bump2v release auto --pr` (or `pull_request = True` in 
 - In the repository's settings, Actions > General > Workflow permissions: tick "Allow GitHub Actions to create and approve pull requests".
 - Pull requests opened with the default `GITHUB_TOKEN` start no workflow runs, so their checks don't run. Pass a GitHub App token as `token` (and to `actions/checkout`) to have them run.
 - bump2v owns `bump2v/release-*`: when more changes land it replaces the one commit there (a force push with a lease, so two runs can't overwrite each other), and commits you push to that branch are replaced too, as the pull request says. It never force-pushes any other branch. If a rule blocks force pushes on every branch, leave `bump2v/release-*` out of it.
+- It needs `tag = True`, with a `tag_name` whose only placeholder is `{new_version}` (the default `v{new_version}` is fine): the missing tag is how bump2v knows a merged pull request still has to be released. Without it, `--pr` stops before changing anything.
 - The version commit leaves out `[skip ci]`, so the merge starts the run that tags it.
-- A version set by hand in an ordinary commit is never tagged for you: bump2v warns and prints the `git tag` command, in case that commit was a release.
+- The first run in this mode also tags a version commit on the branch whose tag never landed. A version set by hand in an ordinary commit is never tagged for you: bump2v warns and prints the `git tag` command, in case that commit was a release.
+- If the release is tagged but the next pull request can't be opened (a missing permission, say), the step still succeeds and reports the release, with a warning; the next run tries the pull request again.
 
 ---
 
@@ -447,7 +449,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 }
 ```
 
-On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) and `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`); there `push.pushed` stays false, because nothing is pushed to the base branch.
+On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`) and, when the release was tagged but the next pull request failed, `warning` (`code`, `message`, `hint`); there `push.pushed` stays false, because nothing is pushed to the base branch.
 
 ---
 

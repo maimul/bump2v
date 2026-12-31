@@ -1436,7 +1436,7 @@ class TestPullRequestMode:
         _merged_feature(work)
         refs = _git(remote, "for-each-ref")
         code, out, _ = _cli(monkeypatch, capsys, "plan", "auto", "--pr")
-        assert code == 0 and "push:   bump2v/release-main, in a pull request into main" in out
+        assert code == 0 and "push:   bump2v/release-main, in a pull request into main\n" in out
         assert "tag:    v1.1.0 (once the pull request is merged)" in out
         assert _git(remote, "for-each-ref") == refs and github.requests == []
         assert _json(monkeypatch, capsys, "release", "auto", "--pr")[0] == 0
@@ -1522,6 +1522,72 @@ class TestPullRequestMode:
         code, out, _ = _cli(monkeypatch, capsys, "release", "patch", "--pr", "--dry-run")
         assert code == 0 and "in a pull request into main" in out
         assert _git(remote, "branch", "--list", "bump2v/release-main") == ""
+
+    def test_a_failed_proposal_still_reports_the_release_it_tagged(self, ci_repo, github, tmp_path,
+                                                                    monkeypatch, capsys):
+        # Otherwise the tag is pushed, the step fails without outputs, and the re-run sees
+        # the tag and reports bumped=false: that release would never be built.
+        work, remote = ci_repo
+        _merged_feature(work)
+        assert _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")[0] == 0
+        _merge_release_pull_request(tmp_path, remote, "squash")
+        github.pulls[0]["state"] = "closed"
+        _git(work, "pull", "-q")
+        _merged_feature(work, "fix.txt", "fix: after the release")
+        github.fail = (403, {"message": "Resource not accessible by integration"})
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync", "--github-output")
+        assert code == 0 and result["released"]["tag"] == "v1.1.0" and result["pull_request"] is None
+        assert result["warning"]["code"] == "pull_request_failed"
+        outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+        assert outputs["bumped"] == "true" and outputs["tag"] == "v1.1.0"
+        assert "v1.1.0" in _git(remote, "tag", "--list")
+        github.fail = None
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync")
+        assert code == 0 and result["new_version"] == "1.1.1"    # proposed on the next run
+
+    def test_a_failed_proposal_with_nothing_tagged_fails(self, ci_repo, github, monkeypatch, capsys):
+        work, _ = ci_repo
+        _merged_feature(work)
+        github.fail = (403, {"message": "Resource not accessible by integration"})
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 1 and result["error"]["code"] == "pull_request_failed"
+
+    @pytest.mark.parametrize("line", ["tag = False", "tag_name = {now:%Y}-v{new_version}"])
+    def test_it_needs_tags(self, ci_repo, monkeypatch, capsys, line):
+        work, remote = ci_repo
+        cfg = work / ".bumpversion.cfg"
+        text = cfg.read_text(encoding="utf-8")
+        cfg.write_text(text.replace("tag = True\n", "tag = False\n") if line == "tag = False"
+                       else text.replace("tag = True\n", f"tag = True\n{line}\n"), encoding="utf-8")
+        _git(work, "commit", "-q", "-am", "chore: config")
+        _git(work, "push", "-q")
+        refs = _git(remote, "for-each-ref")
+        for command in ("release", "plan"):
+            code, result = _json(monkeypatch, capsys, command, "patch", "--pr")
+            assert code == 2 and "needs tag = True" in result["error"]["message"]
+        assert _git(remote, "for-each-ref") == refs
+
+    @pytest.mark.parametrize("where", ["toml", "pyproject", "subfolder"])
+    def test_the_config_turns_it_on_wherever_it_is(self, ci_repo, monkeypatch, capsys, where):
+        # Missing it would push straight to the base branch.
+        work, _ = ci_repo
+        if where == "subfolder":
+            _config_line(work, "pull_request = True")
+            (work / "sub").mkdir()
+            monkeypatch.chdir(work / "sub")
+        else:
+            (work / ".bumpversion.cfg").unlink()
+            name = ".bumpversion.toml" if where == "toml" else "pyproject.toml"
+            (work / name).write_text(
+                '[tool.bumpversion]\ncurrent_version = "1.0.0"\ncommit = true\ntag = true\n'
+                'pull_request = true\n\n[[tool.bumpversion.files]]\nfilename = "VERSION"\n',
+                encoding="utf-8")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-q", "-m", "chore: toml config")
+        code, result = _json(monkeypatch, capsys, "plan", "patch")
+        assert code == 0 and result["mode"] == "pull_request"
 
     def test_no_push_is_a_usage_error(self, ci_repo, monkeypatch, capsys):
         code, result = _json(monkeypatch, capsys, "release", "patch", "--pr", "--no-push")

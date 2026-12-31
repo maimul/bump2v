@@ -53,7 +53,12 @@ target branch and a title), so GitLab opens the merge request: no API token beyo
 More changes update it; merging it is the release, and the next pipeline on `main` tags the
 merged commit. bump2v replaces the one commit on `bump2v/release-*` when more changes land, so
 leave those branches unprotected (or allow force push there). The version commit leaves out
-`[skip ci]`, so the merge starts the pipeline that tags it.
+`[skip ci]`, so the merge starts the pipeline that tags it. It needs `tag = True` in the config.
+
+!!! note
+    New in 1.14, and so far tested against a plain git remote with push options, not a live
+    GitLab. If GitLab doesn't open the merge request, open it from `bump2v/release-main`; the
+    rest works the same.
 
 ## What the release job does
 

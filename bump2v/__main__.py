@@ -785,6 +785,8 @@ def _guard_version_commit():
 
 def cmd_plan(args, opts, out):
     pr_mode = _pr_mode(args, opts)
+    if pr_mode:
+        _require_pr_tags(args)
     found = _merged_release(args) if pr_mode and Git.is_usable() else None
     merged = found if found and found["recognized"] else None
     released = {k: merged[k] for k in ("tag", "version", "previous_version", "sha")} if merged else None
@@ -827,7 +829,7 @@ def cmd_plan(args, opts, out):
         out.data(f"  {payload['config_file']:<40} current_version")
     commit, tag = payload["commit"], payload["tag"]
     preflight = None
-    if push and commit["enabled"] and plan.vcs is Git:
+    if push and commit["enabled"] and plan.vcs is Git and not pr_mode:
         preflight = _push_preflight()
     payload["push"]["preflight"] = preflight
     out.data(f"commit: {commit['message'] if commit['enabled'] else 'no'}")
@@ -2012,9 +2014,23 @@ def _propose_release(out, args, auto, base, branch, target):
     return plan, pull
 
 
+def _require_pr_tags(args):
+    """Pull-request mode knows a merged release by its missing tag, so it needs tags."""
+    config = _light_config(args)
+    template = str(config.get("tag_name", "v{new_version}"))
+    if not _config_bool(config, "tag") or _PLACEHOLDER.findall(template) != ["{new_version}"]:
+        raise Failure(
+            EXIT_USAGE, "usage",
+            "Releasing through a pull request needs tag = True, and a tag_name whose only "
+            "placeholder is {new_version}: the missing tag is how bump2v knows a merged "
+            "release pull request still has to be released. Nothing was changed.",
+            hint="Set tag = True in the config (tag_name = v{new_version} is the default).")
+
+
 def _release_pull_request(args, opts, out):
     """`release <part> --pr`: tag a release pull request that was merged, then propose the
     next release in a pull request of its own. Never pushes to the base branch."""
+    _require_pr_tags(args)
     if "--dry-run" in args:
         return cmd_plan([a for a in args if a != "--dry-run"], {**opts, "pr": True}, out)
     if opts["push"] is False:
@@ -2032,7 +2048,8 @@ def _release_pull_request(args, opts, out):
     done = {"released": None}  # a release tagged by an earlier attempt of this run
     for attempt in range(1, attempts + 1):
         try:
-            return _pull_request_once(args, opts, out, sync, branch, target, attempt, done)
+            return _pull_request_once(args, opts, out, sync, branch, target, attempt, done,
+                                      attempt == attempts)
         except Failure as failure:
             if not sync or attempt == attempts or not (
                     failure.code == "push_rejected" or failure.reason == "unreachable"):
@@ -2041,7 +2058,7 @@ def _release_pull_request(args, opts, out):
             time.sleep(2 * attempt)
 
 
-def _pull_request_once(args, opts, out, sync, branch, target, attempt, done):
+def _pull_request_once(args, opts, out, sync, branch, target, attempt, done, last=True):
     if sync:
         _sync(out, args, allow_released=True)
     _unshallow(out, "to find the last release")
@@ -2051,7 +2068,24 @@ def _pull_request_once(args, opts, out, sync, branch, target, attempt, done):
     elif found:
         _warn_untagged(out, found, target.remote)
     released = done["released"]
+    try:
+        return _propose_next(args, opts, out, branch, target, attempt, released)
+    except Failure as failure:
+        retrying = sync and not last and (failure.code == "push_rejected" or failure.reason == "unreachable")
+        if not released or retrying or failure.exit_code == EXIT_NOTHING_TO_RELEASE:
+            raise
+        # The release is tagged and pushed: report it, so the jobs after this step build
+        # it. The next run proposes the next release again.
+        out.say(f"warning: released {released['version']}, but the next release couldn't be "
+                f"proposed: {failure.message}" + (f" {failure.hint}" if failure.hint else ""))
+        _pull_request_outputs(out, opts, released, None, args)
+        return {"dry_run": False, "mode": "pull_request", "released": released,
+                "pull_request": None, "current_version": released["version"],
+                "new_version": None, "attempts": attempt,
+                "warning": {"code": failure.code, "message": failure.message, "hint": failure.hint}}
 
+
+def _propose_next(args, opts, out, branch, target, attempt, released):
     try:
         auto = _detect_bump_level(args, out, loose=True)
     except Failure as failure:
@@ -2063,10 +2097,9 @@ def _pull_request_once(args, opts, out, sync, branch, target, attempt, done):
         if not released:
             raise Failure(EXIT_NOTHING_TO_RELEASE, "nothing_to_release",
                           "No commits since the last release, so there is nothing to propose.")
-        current = released["version"]
         payload = {"dry_run": False, "mode": "pull_request", "released": released,
-                   "pull_request": None, "current_version": current, "new_version": None,
-                   "attempts": attempt}
+                   "pull_request": None, "current_version": released["version"],
+                   "new_version": None, "attempts": attempt}
         _pull_request_outputs(out, opts, released, None, args)
         return payload
     if part == "auto":
@@ -2077,9 +2110,8 @@ def _pull_request_once(args, opts, out, sync, branch, target, attempt, done):
     payload = _payload(plan, _first_positional(args), auto if part == "auto" else None, True)
     payload.update(mode="pull_request", released=released, pull_request=pull, attempts=attempt)
     payload["commit"]["sha"] = pull["sha"]
-    payload["tag"]["name"] = _render_tag(plan, plan.args.new_version, None) \
-        if _config_bool(_light_config(args), "tag") else None
-    payload["tag"]["enabled"] = bool(payload["tag"]["name"])
+    payload["tag"]["name"] = _render_tag(plan, plan.args.new_version, None)
+    payload["tag"]["enabled"] = True
     _pull_request_outputs(out, opts, released, pull, args)
     return payload
 

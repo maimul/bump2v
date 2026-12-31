@@ -219,6 +219,11 @@ Two settings first:
    don't run. To have them run, pass a GitHub App token as `token` and to `actions/checkout`
    (see [Protected branches](#protected-branches) for making one).
 
+It needs `tag = True` in the config (the default `tag_name = v{new_version}` is fine): the
+missing tag is how bump2v knows a merged pull request still has to be released. If the release
+is tagged but the next pull request can't be opened, the step still succeeds with the release's
+outputs and a warning, and the next run tries the pull request again.
+
 bump2v owns `bump2v/release-*`: when more changes land it replaces the one commit there with a
 force push with a lease, and it never force-pushes any other branch. If a ruleset blocks force
 pushes on every branch, leave `bump2v/release-*` out of it. Turn on "Automatically delete head
