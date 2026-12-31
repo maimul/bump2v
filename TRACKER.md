@@ -11,7 +11,7 @@ Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md). Research behind it: [docs/research/
 None. Personal repo with no team board, so `/track-sync` does not apply.
 
 ## Now
-- T-039 (started 2026-12-31: the first repo's branch is prepared and waits for the owner to push it and the team to merge it; the pin stays 1.13.0) Team adoption of 1.13: pin every pipeline (Action SHA or `==` for pip), the version step beside the hand-written read (shadow mode, staging then main), a `check` job on PRs, Releasing sections; owners decide the behaviour changes. Details stay in the private plan, not here.
+- T-039 (started 2026-12-31: the first repo's PR is open and its new `check` job passed; it waits for the team to merge it; the pin stays 1.13.0) Team adoption of 1.13: pin every pipeline (Action SHA or `==` for pip), the version step beside the hand-written read (shadow mode, staging then main), a `check` job on PRs, Releasing sections; owners decide the behaviour changes. Details stay in the private plan, not here.
 - T-041 Demo GIF in the README (research 05): recorded with VHS from `docs/demo/demo.tape` (init, plan auto, auto in a throwaway Node project; 22 s, 219 KB; its first frame says what follows, for readers with animation off), committed; shows on GitHub and PyPI with the next release.
 
 ## Next
