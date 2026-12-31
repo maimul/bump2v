@@ -26,6 +26,19 @@ inputs:
       "true" creates a GitHub Release for the new tag, with GitHub's generated notes, after a
       successful push. Needs permissions contents: write.
     default: "false"
+  pull-request:
+    description: >-
+      "true" releases through a pull request, for branches nobody may push to: the version
+      commit goes to bump2v/release-<branch> in a pull request, and the run after it is merged
+      tags it. Needs permissions contents: write and pull-requests: write, and "Allow GitHub
+      Actions to create and approve pull requests" in the repository's Actions settings.
+    default: "false"
+  token:
+    description: >-
+      The token that opens the release pull request (pull-request mode only). Pull requests
+      opened with the default GITHUB_TOKEN start no workflow runs, so their checks don't run;
+      pass a GitHub App or personal token to have them run.
+    default: ${{ github.token }}
 
 outputs:
   version:
@@ -46,6 +59,12 @@ outputs:
   pushed:
     description: '"true" when the commit and tag were pushed'
     value: ${{ steps.bump.outputs.pushed }}
+  pull-request:
+    description: The release pull request this step opened or updated (pull-request mode; empty when none or on another host)
+    value: ${{ steps.bump.outputs.pull_request }}
+  proposed-version:
+    description: The version the release pull request proposes (pull-request mode; empty when none)
+    value: ${{ steps.bump.outputs.proposed_version }}
 
 runs:
   using: composite
@@ -61,6 +80,9 @@ runs:
         BUMP2V_PUSH: ${{ inputs.push }}
         BUMP2V_RETRY: ${{ inputs.retry }}
         BUMP2V_ARGS: ${{ inputs.args }}
+        BUMP2V_PULL_REQUEST: ${{ inputs.pull-request }}
+        # Only pull-request mode gets the token; it opens the pull request.
+        BUMP2V_TOKEN: ${{ inputs.pull-request == 'true' && inputs.token || '' }}
       run: |
         python=$(command -v python3 || command -v python)
         "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
@@ -69,6 +91,10 @@ runs:
         }
         args=(release "$BUMP2V_PART" --sync --retry "$BUMP2V_RETRY" --github-output)
         if [ "$BUMP2V_PUSH" = "false" ]; then args+=(--no-push); fi
+        if [ "$BUMP2V_PULL_REQUEST" = "true" ]; then
+          args+=(--pr)
+          export GITHUB_TOKEN="$BUMP2V_TOKEN"
+        fi
         set +e
         # BUMP2V_ARGS is a list of options, so it is split on purpose.
         # shellcheck disable=SC2086

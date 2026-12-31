@@ -58,6 +58,8 @@ jobs:
 | `working-directory` | `.` | Where the bump2v config is |
 | `args` | | Extra bump2v options, for example `--config-file release.cfg` |
 | `github-release` | `false` | `true` creates a GitHub Release for the new tag after the push, with GitHub's generated notes |
+| `pull-request` | `false` | `true` releases through a pull request, for a branch nobody may push to ([below](#release-through-a-pull-request)) |
+| `token` | `github.token` | The token that opens the release pull request (pull-request mode only) |
 
 | Output | |
 |---|---|
@@ -67,6 +69,8 @@ jobs:
 | `sha` | The commit to build: the version commit, or HEAD when nothing was released |
 | `bumped` | `true` when a new version was committed |
 | `pushed` | `true` when the commit and tag were pushed |
+| `pull-request` | Pull-request mode: the release pull request opened or updated, or empty |
+| `proposed-version` | Pull-request mode: the version it proposes, or empty |
 
 The Action needs Python 3.11 or newer on the runner; GitHub-hosted runners have it. On a
 self-hosted runner without it, add `actions/setup-python` first. `github-release` also needs the
@@ -168,6 +172,62 @@ requests or status checks. Let a GitHub App bypass the rule, and push with its t
 Unlike `GITHUB_TOKEN` pushes, an App token's push starts new workflow runs. The run for the
 version commit finds the tip already released and reports `bumped=false`, so gate the jobs
 after it on `bumped`, as in the example at the top.
+
+## Release through a pull request
+
+When a rule requires pull requests and you'd rather not let a bot bypass it, let bump2v propose
+each release in a pull request instead. Nothing is pushed to `main`:
+
+```yaml
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      sha: ${{ steps.bump.outputs.sha }}
+      bumped: ${{ steps.bump.outputs.bumped }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: bump
+        uses: maimul/bump2v@v1
+        with:
+          pull-request: "true"
+```
+
+- **A push with changes to release** commits the bump on `bump2v/release-main` and opens a pull
+  request into `main` that lists the changes. The step reports `bumped=false`, so build jobs
+  gated on `bumped` don't run yet, and `proposed-version` says what the pull request proposes.
+- **More changes** update the same pull request to the new version. A run with nothing new
+  leaves the branch alone, so approvals stay.
+- **Merging it** (squash, merge or rebase) is the release: that push's run tags the merged
+  commit and reports `bumped=true`, `tag` and `sha`, and the jobs after it build that commit.
+
+Two settings first:
+
+1. Settings > Actions > General > Workflow permissions: tick **Allow GitHub Actions to create
+   and approve pull requests**. Without it, the step fails with that hint.
+2. Pull requests opened with the default `GITHUB_TOKEN` start no workflow runs, so their checks
+   don't run. To have them run, pass a GitHub App token as `token` and to `actions/checkout`
+   (see [Protected branches](#protected-branches) for making one).
+
+It needs `tag = True` in the config (the default `tag_name = v{new_version}` is fine): the
+missing tag is how bump2v knows a merged pull request still has to be released. If the release
+is tagged but the next pull request can't be opened, the step still succeeds with the release's
+outputs and a warning, and the next run tries the pull request again.
+
+bump2v owns `bump2v/release-*`: when more changes land it replaces the one commit there with a
+force push with a lease, and it never force-pushes any other branch. If a ruleset blocks force
+pushes on every branch, leave `bump2v/release-*` out of it. Turn on "Automatically delete head
+branches" if you like; bump2v makes the branch again for the next release.
 
 ## Without the Action
 

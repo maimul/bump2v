@@ -152,9 +152,28 @@ at push time. Each host has its own way to let a release job through; see
 [GitHub Actions](ci/github-actions.md#protected-branches), [GitLab](ci/gitlab.md#let-the-job-push)
 and [Bitbucket](ci/other.md#bitbucket-pipelines).
 
+Or don't push to the branch at all: `bump2v release auto --pr` proposes the release in a pull
+request (a merge request on GitLab), and the run after it is merged tags it. See
+[Release through a pull request](ci/github-actions.md#release-through-a-pull-request).
+
 `bump2v plan` makes a test push (`git push --dry-run` of the same push the release makes, which
 changes nothing on the remote) and warns when this identity may not push, the branch has no
 upstream, or the remote branch has commits this checkout doesn't. The host's branch rules are checked only at a real push, so the test push can't see them.
+
+## When a release went wrong
+
+Set `repair = True` in the config (`bump2v init` does for new projects), and bump2v fixes three
+cases instead of stopping or releasing the wrong number:
+
+- **The version commit landed, its tag didn't.** bump2v tags that commit, pushes the tag and
+  reports the release, so the build after it runs.
+- **A merge took an older config back** while a newer release is tagged on the branch. bump2v
+  bumps from that release, so the version doesn't go backwards.
+- **The next tag is taken** by a commit on no branch, as a release whose push failed leaves one.
+  bump2v releases the next free version and leaves the tag alone.
+
+Without it, the first case exits 7 and the third exits 5, each with the command that fixes it,
+and the second warns. `bump2v plan` shows what repair would do. It never deletes or moves a tag.
 
 ## Check before you release
 

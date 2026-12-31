@@ -101,7 +101,7 @@ Checked against each tool's own docs in December 2026 (bump-my-version 1.9.1, Co
 | `bump2v init [--agents]` | Write `.bumpversion.cfg` for this project. `--agents` also adds release instructions for AI coding agents |
 | `bump2v --version` | Print bump2v's own version |
 
-Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`. For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
+Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`, `--pr` (release through a pull request, [below](https://github.com/maimul/bump2v#release-through-a-pull-request)), `--repair` (fix a release that went wrong, [below](https://github.com/maimul/bump2v#repair--true--fix-a-release-that-went-wrong)). For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
 
 To set an exact version, skip the part: `bump2v --new-version 2.0.0` (or `bump2v plan --new-version 2.0.0` to preview). An unknown part (`bump2v pach`) stops with exit code 2 and lists the parts your config has, before anything is written.
 
@@ -119,7 +119,7 @@ If your config defines a part named `release`, `bump2v release` on its own still
 | `fix: ...`, `chore: ...`, anything else | patch |
 | `feat!: ...`, or a `BREAKING CHANGE:` footer | major |
 
-Scopes count (`feat(auth):` is `feat`), and the highest level across all the commits wins. For a merge commit (`Merge pull request #12 from …`), the PR title on the first line of its body is what counts, so `feat: …` PR titles work even when the commits inside aren't conventional. With no earlier release it bumps patch. With nothing new since the last release it stops with exit code 7. In CI, check out the full history (`fetch-depth: 0` in GitHub Actions); a shallow clone that hides the last release fails with exit code 1 instead of guessing.
+Scopes count (`feat(auth):` is `feat`), and the highest level across all the commits wins. For a merge commit (`Merge pull request #12 from …`), the PR title on the first line of its body is what counts, so `feat: …` PR titles work even when the commits inside aren't conventional. With no earlier release it bumps patch. With nothing new since the last release it stops with exit code 7. In a shallow clone that hides the last release, bump2v first fetches the rest of the history (`fetch-depth: 0` in GitHub Actions saves that step); if it can't, it stops with exit code 1 instead of guessing.
 
 ---
 
@@ -258,12 +258,12 @@ What the action does for you:
 - **Bumps from the branch tip.** CI checks out the commit that triggered the run; if another run pushed since, the action fast-forwards first instead of bumping a stale commit.
 - **Retries a lost race.** If another run still pushes first, it drops its own version commit and tag, catches up and bumps again (`retry`, default 3).
 - **Skips a released tip.** If the branch tip is already a version commit, it succeeds with `bumped=false` and the current version, so later steps still have a version to use.
-- **Pushes atomically.** The branch and tag land together or not at all, so no orphan tags.
+- **Pushes atomically.** The branch and tag land together or not at all, so no orphan tags. It names exactly the branch and the new tag, so a lightweight tag, an upstream with another name or `push.default = nothing` can't get in the way, and it tries again when the network or the host fails.
 - **Outputs** `version`, `previous-version`, `tag`, `sha` (the commit to build), `bumped`, `pushed`.
 - **Runs from its own commit.** No `pip install`, nothing downloaded; pin it by SHA and that exact code runs. Needs Python 3.11+ on the runner (GitHub-hosted runners have it).
 - **Makes the GitHub Release** when you ask: `github-release: "true"` creates it for the new tag, with GitHub's generated notes.
 
-Inputs: `part` (`auto`), `push` (`true`), `retry` (`3`), `working-directory` (`.`), `args` (extra bump2v options), `github-release` (`false`).
+Inputs: `part` (`auto`), `push` (`true`), `retry` (`3`), `working-directory` (`.`), `args` (extra bump2v options), `github-release` (`false`), `pull-request` (`false`; [release through a pull request](https://github.com/maimul/bump2v#release-through-a-pull-request)) and `token` (the token that opens that pull request). In pull-request mode the step also outputs `pull-request` (its URL) and `proposed-version`.
 
 **Two read-only steps** in the same repository change nothing:
 
@@ -307,8 +307,51 @@ Use `version` in a job that builds or deploys what an earlier run released, and 
 - `bump2v release auto --json` returns the old and new version, files, commit SHA, tag and push result in one object.
 - `--no-push` commits and tags without pushing, for jobs that push later or not at all.
 - Pushes made with `GITHUB_TOKEN` don't start new workflow runs, so the version commit won't trigger the pipeline again. Use a `concurrency` group so two releases never race.
-- bump2v stops before writing anything if the new tag already exists (exit 5), and keeps the commit and tag local if HEAD is detached (exit 6).
+- bump2v stops before writing anything if the new tag already exists (exit 5), or if there is no branch to push to (exit 6): a detached HEAD (`detached_head`), a branch with no upstream (`no_upstream`), or one that tracks a branch of another name (`upstream_mismatch`, as `git checkout -b feature origin/main` sets up; `push.default = upstream` pushes there on purpose). Before 1.14 these failed after the commit and tag were made, as `push_failed`.
+- On a CI that checks out a detached commit, bump2v first puts back the branch the CI names: GitLab, Bitbucket, Jenkins, Azure Pipelines, CircleCI, Buildkite, Travis CI and Drone, and elsewhere `BUMP2V_BRANCH`. It does so only when the checked-out commit is on that branch, and it refuses pull request runs, which check out a merge commit instead of a branch.
+- When a push fails, the error says why, with the fix: a branch rule (and where to add a bypass), commits that must be signed, a missing permission (`contents: write`), or the network (tried three times first). It also gives the commands that push the version commit and tag later, or undo them. With `--json`, `error.reason` names the cause, and `retryable` is true only for the network. If the commit landed but its tag didn't, the next run says so, and `bump2v --tag-only` tags it (also when the version commit has `[skip ci]`).
 - The branch and the tag are pushed together (`git push --atomic`): if the push is rejected because another run pushed first, no tag is left behind on the remote to block the next bump.
+
+---
+
+## Release through a pull request
+
+When nobody may push to `main`, not even a release job, let bump2v propose each release in a pull request instead:
+
+```yaml
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: bump
+        uses: maimul/bump2v@v1
+        with:
+          pull-request: "true"
+```
+
+1. A push to `main` with changes to release: bump2v commits the bump on its own branch, `bump2v/release-main`, and opens a pull request into `main` that lists the changes. `main` isn't touched, and nothing is tagged.
+2. More changes land: the same pull request is updated to the new version (a `feat:` after a `fix:` turns 1.4.1 into 1.5.0). A run with nothing new leaves the branch alone, so approvals stay.
+3. You merge the pull request (squash, merge or rebase): the run on `main` tags the merged commit, pushes the tag, and reports `bumped=true` with its `sha`, so the build jobs after it run as usual. The next change starts the next pull request.
+
+Outside GitHub Actions: `bump2v release auto --pr` (or `pull_request = True` in the config; bump2v 1.13 and older ignore that key and push straight to the branch, so pin 1.14 or later). On GitHub it opens the pull request with `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login; on GitLab with push options (`merge_request.create`), so no token is needed beyond the push. Elsewhere it pushes the branch and tells you to open the pull request. `bump2v plan auto --pr` shows what would be proposed, and what the next run would tag.
+
+- In the repository's settings, Actions > General > Workflow permissions: tick "Allow GitHub Actions to create and approve pull requests".
+- Pull requests opened with the default `GITHUB_TOKEN` start no workflow runs, so their checks don't run. Pass a GitHub App token as `token` (and to `actions/checkout`) to have them run.
+- bump2v owns `bump2v/release-*`: when more changes land it replaces the one commit there (a force push with a lease, so two runs can't overwrite each other), and commits you push to that branch are replaced too, as the pull request says. It never force-pushes any other branch. If a rule blocks force pushes on every branch, leave `bump2v/release-*` out of it.
+- It needs `tag = True`, with a `tag_name` whose only placeholder is `{new_version}` (the default `v{new_version}` is fine): the missing tag is how bump2v knows a merged pull request still has to be released. Without it, `--pr` stops before changing anything.
+- The version commit leaves out `[skip ci]`, so the merge starts the run that tags it.
+- The first run in this mode also tags a version commit on the branch whose tag never landed. A version set by hand in an ordinary commit is never tagged for you: bump2v warns and prints the `git tag` command, in case that commit was a release.
+- If the release is tagged but the next pull request can't be opened (a missing permission, say), the step still succeeds and reports the release, with a warning; the next run tries the pull request again.
 
 ---
 
@@ -384,7 +427,7 @@ Output is plain text (no emoji) when it isn't going to a terminal, or when `NO_C
 | 3 | Working tree has uncommitted changes |
 | 4 | A configured file doesn't contain the current version, there is no current version, or (`check`) a tag on this branch is newer, or a `--compare-to` branch is ahead |
 | 5 | The new tag already exists |
-| 6 | Push failed (or HEAD is detached); the commit and tag are local |
+| 6 | Push failed: the commit and tag are local, and the error says why and gives the commands to push or undo them. Or there is no branch to push to (a detached HEAD, no upstream), and nothing was written |
 | 7 | Nothing to release |
 
 Exit code 1 with the error code `commit_failed` means a git hook (pre-commit, commit-msg) or commit signing refused the version commit. bump2v has put the files and the git index back as they were, so fix what git reported and run it again. If the hook shouldn't run on version commits, set `commit_args = --no-verify`.
@@ -393,7 +436,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 
 ```json
 {
-  "format_version": "1.3",
+  "format_version": "1.5",
   "command": "plan",
   "ok": true,
   "current_version": "1.2.3",
@@ -406,7 +449,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 }
 ```
 
-On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`.
+On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`) and, when the release was tagged but the next pull request failed, `warning` (`code`, `message`, `hint`); there `push.pushed` stays false, because nothing is pushed to the base branch. 1.5 also added `repaired`, a list of what `repair` did (`action`: `tagged`, `realigned` or `skipped`, with `tag` and `to`).
 
 ---
 
@@ -419,6 +462,25 @@ bump2v patch --no-push
 ```
 
 Or set `push = False` in `[bumpversion]`; `--push` overrides it for one run.
+
+---
+
+### `repair = True` — Fix a release that went wrong
+
+```ini
+[bumpversion]
+repair = True
+```
+
+With `repair = True` (or `--repair` for one run), bump2v fixes three ways a release goes wrong instead of stopping or releasing the wrong version:
+
+| What happened | Without repair | With repair |
+|---|---|---|
+| The version commit reached the branch, its tag didn't (a push cut off, a tag rule) | Exit 7 with a warning: nothing to release | Tags that commit, pushes the tag, and reports the release (`bumped=true`) so it gets built |
+| A merge took an older config back, below a release tagged on this branch (`v1.2.0` is there, the config says 1.1.0) | Releases 1.1.1, which sorts below 1.2.0, with a warning | Releases 1.2.1 from 1.2.0 |
+| The next version's tag is on a commit that isn't on this branch (a release whose push failed, or another branch's release) | Exit 5 | Releases the next free version (1.0.2 past a taken `v1.0.1`) and leaves the tag alone, since it may have published |
+
+It never deletes or moves a tag, never pushes a tag without its commit, never steps past a major version, never overrides a `--new-version` you give, and realigns only to a tag whose commit has that version in this config. `plan` shows what it would do (`repaired` in `--json`). `bump2v init` writes `repair = True` in new configs; a config without it keeps the old results. Needs bump2v 1.14 or later; older versions ignore it.
 
 ---
 
@@ -528,6 +590,8 @@ commit_args =
 ignore_missing_version = False
 extra_files =
 push = True                   # False: commit and tag, but don't push
+pull_request = False          # True: release through a pull request (as --pr)
+repair = False                # True: fix a release that went wrong (as --repair)
 replace_all = True            # False: bump only the first match in each file
 allow_dirty = False
 
