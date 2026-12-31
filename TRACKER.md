@@ -24,6 +24,7 @@ None. Personal repo with no team board, so `/track-sync` does not apply.
 - T-003 The `testing` branch is stale (last commit at 1.1.16). Delete it once the user confirms.
 
 ## Blocked
+- T-045 GitHub lists Claude among the contributors. The one commit that credits it, `8d31d5e` (2026-06-01), is off `main` (main has the same commit without the line, `a92e5ec`, same files and parent) but tag v1.6.1 still points at it, so GitHub keeps it. Fix: point v1.6.1 at `a92e5ec` (no GitHub Release uses the tag; PyPI 1.6.1 has the same files). It needs a forced tag update, which the "version tags are immutable" ruleset blocks, so it's the owner's: pause the ruleset, move the tag, turn the ruleset back on. GitHub's contributor list may take a while to drop it. New commits that credit Claude now fail CI (lint.yml). Unblocks: the user.
 - T-042 PyPI says the trusted publisher accepts any GitHub environment; limit it to `pypi` (pypi.org > bump2v > Settings > Publishing), so only the protected environment can publish. The workflow already uses `pypi`, so releases keep working. Unblocks: the user.
 - T-031 Try the GitLab templates on a real GitLab project, then publish them to the CI/CD Catalog (a GitLab project whose pipeline creates releases with the `release` keyword). Unblocks: the user (a GitLab project).
 - T-030 List the Action on GitHub Marketplace: edit the newest release, tick "Publish this Action to the GitHub Marketplace", category Continuous integration. Web UI with 2FA only. Unblocks: the user.

@@ -1,5 +1,5 @@
-# Lints the Python code (ruff) and the workflows (actionlint, with shellcheck on every
-# run: block) on every push to main and every pull request.
+# Lints the Python code (ruff), the workflows (actionlint, with shellcheck on every run:
+# block) and the commit messages on every push to main and every pull request.
 
 name: Lint
 
@@ -42,3 +42,19 @@ jobs:
       # preinstalled on the runner, so actionlint also checks every run: script.
       - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - run: '"$(go env GOPATH)/bin/actionlint" -color'
+
+  commit-messages:
+    name: No AI co-author lines
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # A Co-authored-by line for Claude lists it among the repository's contributors, and
+      # only rewriting published history takes that back: stop it before it lands.
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/check-commit-messages.sh "$BASE" "$HEAD"
