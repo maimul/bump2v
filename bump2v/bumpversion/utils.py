@@ -57,6 +57,11 @@ def write_text_raw(path, text, had_bom=False):
         f.write((UTF8_BOM if had_bom else b"") + text.encode("utf-8"))
 
 
+def _literal(text):
+    """A regex for `text`, letting each newline in it match \\n, \\r\\n or \\r."""
+    return r"(?:\r\n|\r|\n)".join(re.escape(part) for part in text.split("\n"))
+
+
 def _search_regex(search):
     """Match `search` literally, letting each newline in it match \\n, \\r\\n or \\r.
 
@@ -171,11 +176,36 @@ class ConfiguredFile:
             return
 
         # version not found
+        found = self.found_instead(context)
         raise VersionNotFoundException(
-            "Did not find '{}' in file: '{}'".format(
-                search_expression, self.path
+            "Did not find '{}' in file: '{}'{}".format(
+                search_expression, self.path,
+                " (it has {} there)".format(found) if found else "",
             )
         )
+
+    _VERSIONISH = r"v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?"
+
+    def found_instead(self, context):
+        """The version the file has where `search` expects current_version, or None.
+
+        For a custom search (`"version": "{current_version}"`) it is what stands in that
+        place. For the default search, only a file with a single X.Y.Z in it says.
+        """
+        template = self._versionconfig.search
+        if template.count("{current_version}") != 1 or not os.path.exists(self.path):
+            return None
+        head, tail = template.split("{current_version}")
+        try:
+            head, tail = head.format(**context), tail.format(**context)
+        except (KeyError, IndexError, ValueError):
+            return None
+        text, _ = read_text_raw(self.path)
+        if not head and not tail:
+            found = set(re.findall(r"(?<![\w.])" + self._VERSIONISH + r"(?![\w.])", text))
+            return found.pop() if len(found) == 1 else None
+        match = re.search(_literal(head) + "(" + self._VERSIONISH + ")" + _literal(tail), text)
+        return match.group(1) if match else None
 
     def contains(self, search):
         if not search:
@@ -302,6 +332,9 @@ class KeepAChangelogFile(ConfiguredFile):
         text, _ = read_text_raw(self.path)
         found = self._heading_index(text) is not None
         return (1 if found else 0), found
+
+    def found_instead(self, context):
+        return None  # a changelog holds every version; none of them is "the" version
 
     def compute_replacement(self, current_version, new_version, context, previous=None):
         if previous is not None:

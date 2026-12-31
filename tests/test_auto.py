@@ -164,6 +164,7 @@ import subprocess
 import sys
 
 from bump2v import __main__ as bump2v_main
+from bump2v.output import Output
 
 
 def _git(cwd, *args):
@@ -254,7 +255,7 @@ class TestPlan:
         work, _ = repo
         code, result = _json(monkeypatch, capsys, "plan", "minor")
         assert code == 0
-        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.3"
+        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.4"
         assert (result["current_version"], result["new_version"]) == ("1.0.0", "1.1.0")
         assert result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
         assert result["tag"]["name"] == "v1.1.0"
@@ -319,13 +320,16 @@ class TestRelease:
         assert _git(work, "rev-parse", "HEAD") == head
         assert _git(work, "status", "--porcelain") == ""
 
-    def test_detached_head_keeps_the_commit_and_exits_6(self, repo, monkeypatch, capsys):
+    def test_detached_head_stops_before_anything_is_written(self, repo, monkeypatch, capsys):
         work, remote = repo
         _git(work, "checkout", "-q", "--detach")
         remote_head = _git(remote, "rev-parse", "main")
         code, result = _json(monkeypatch, capsys, "patch")
         assert code == 6 and result["error"]["code"] == "detached_head"
-        assert _git(work, "log", "-1", "--format=%s").startswith("Bump version: 1.0.0")
+        assert "Nothing was changed" in result["error"]["message"]
+        assert _git(work, "log", "-1", "--format=%s") == "local, not pushed"
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        assert _git(work, "tag", "--list") == ""
         assert _git(remote, "rev-parse", "main") == remote_head
 
     def test_release_alone_still_bumps_a_part_named_release(self, repo, monkeypatch, capsys):
@@ -365,7 +369,8 @@ class TestShowAndCheck:
         (work / "VERSION").write_text("1.0.9\n", encoding="utf-8")
         code, result = _json(monkeypatch, capsys, "check")
         assert code == 4 and result["error"]["code"] == "version_drift"
-        assert result["files"] == [{"path": "VERSION", "found": False, "matches": 0, "ignored": False}]
+        assert result["files"] == [{"path": "VERSION", "found": False, "matches": 0, "has": "1.0.9",
+                                    "ignored": False}]
 
 
 class TestUsage:
@@ -427,12 +432,26 @@ class TestAutoBoundary:
         assert result["auto"]["since"] == boundary
         assert result["auto"]["level"] == "patch" and result["new_version"] == "1.0.1"
 
-    def test_shallow_clone_without_the_last_release_fails(self, repo, tmp_path, monkeypatch, capsys):
+    def test_shallow_clone_fetches_the_history_it_needs(self, repo, tmp_path, monkeypatch, capsys):
         work, _ = repo
         _git(work, "tag", "v1.0.0", "HEAD~1")
         _commit(work, "a.txt", "feat: a feature")
         clone = tmp_path / "shallow"
         _git(tmp_path, "clone", "-q", "--depth", "1", "--no-tags", work.as_uri(), str(clone))
+        monkeypatch.chdir(clone)
+        code, out, err = _cli(monkeypatch, capsys, "plan", "auto", "--json")
+        result = json.loads(out)
+        assert code == 0 and result["auto"]["since"] == "v1.0.0" and result["new_version"] == "1.1.0"
+        assert "fetched the full history" in err
+        assert _git(clone, "rev-parse", "--is-shallow-repository") == "false"
+
+    def test_shallow_clone_that_cannot_fetch_fails(self, repo, tmp_path, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1.0.0", "HEAD~1")
+        _commit(work, "a.txt", "feat: a feature")
+        clone = tmp_path / "shallow"
+        _git(tmp_path, "clone", "-q", "--depth", "1", "--no-tags", work.as_uri(), str(clone))
+        _git(clone, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
         monkeypatch.chdir(clone)
         code, result = _json(monkeypatch, capsys, "plan", "auto")
         assert code == 1 and result["error"]["code"] == "shallow_clone"
@@ -476,7 +495,7 @@ class TestAtomicPush:
 
         class Result:
             def __init__(self, returncode, stderr=""):
-                self.returncode, self.stderr = returncode, stderr
+                self.returncode, self.stdout, self.stderr = returncode, "", stderr
 
         def run(cmd, **kwargs):
             calls.append(cmd)
@@ -485,9 +504,13 @@ class TestAtomicPush:
             return Result(0)
 
         monkeypatch.setattr(bump2v_main.subprocess, "run", run)
-        assert bump2v_main._push_branch_and_tags() == (True, False)
-        assert calls == [["git", "push", "--atomic", "--follow-tags"], ["git", "push"],
-                         ["git", "push", "--follow-tags"]]
+        target = bump2v_main._Target("origin", "main")
+        assert bump2v_main._push_branch_and_tags(Output(), target, ["v1.0.1"]) == ("ok", None, None)
+        assert calls == [
+            ["git", "push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/v1.0.1"],
+            ["git", "push", "origin", "HEAD:refs/heads/main"],
+            ["git", "push", "origin", "refs/tags/v1.0.1"],
+        ]
 
 
 # --- CI: --sync, --retry, --github-output ---
@@ -557,11 +580,11 @@ class TestRetry:
         real_push = bump2v_main._push_branch_and_tags
         calls = []
 
-        def push_after_someone_else():
+        def push_after_someone_else(*args):
             calls.append(1)
             if len(calls) == 1:   # another run lands between our bump and our push
                 _push_from_other_clone(tmp_path, remote, "fix: the other run")
-            return real_push()
+            return real_push(*args)
 
         monkeypatch.setattr(bump2v_main, "_push_branch_and_tags", push_after_someone_else)
         monkeypatch.setattr(bump2v_main.time, "sleep", lambda seconds: None)
@@ -575,9 +598,9 @@ class TestRetry:
         work, remote = ci_repo
         real_push = bump2v_main._push_branch_and_tags
 
-        def always_beaten():
+        def always_beaten(*args):
             _push_from_other_clone(tmp_path, remote, "fix: yet another run")
-            return real_push()
+            return real_push(*args)
 
         monkeypatch.setattr(bump2v_main, "_push_branch_and_tags", always_beaten)
         monkeypatch.setattr(bump2v_main.time, "sleep", lambda seconds: None)
@@ -919,3 +942,212 @@ class TestShallowClone:
     def test_a_full_clone_does_not_warn(self, repo, monkeypatch, capsys):
         code, out, err = _cli(monkeypatch, capsys, "check")
         assert code == 0 and "shallow" not in err
+
+
+# --- a release that always reaches the remote, or stops with nothing half-done ---
+
+def _config_line(work, line):
+    cfg = work / ".bumpversion.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("tag = True\n", f"tag = True\n{line}\n"),
+                   encoding="utf-8")
+    _git(work, "commit", "-q", "-am", "chore: config")
+
+
+def _hook(remote, script):
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    hook.chmod(0o755)
+
+
+class TestPushTarget:
+    def test_a_lightweight_tag_reaches_the_remote(self, repo, monkeypatch, capsys):
+        # --follow-tags pushes annotated tags only; tag_message left empty makes a lightweight one.
+        work, remote = repo
+        _config_line(work, "tag_message =")
+        code, result = _json(monkeypatch, capsys, "patch")
+        assert code == 0 and result["push"]["pushed"]
+        assert _git(remote, "tag", "--list") == "v1.0.1"
+        assert _git(remote, "cat-file", "-t", "v1.0.1") == "commit"
+
+    def test_push_default_nothing_still_pushes(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "config", "push.default", "nothing")
+        code, _ = _json(monkeypatch, capsys, "patch")
+        assert code == 0
+        assert _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
+        assert _git(remote, "tag", "--list") == "v1.0.1"
+
+    def test_pushes_to_an_upstream_with_another_name(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "branch", "-m", "main", "release")
+        _git(work, "branch", "--set-upstream-to", "origin/main")
+        code, _ = _json(monkeypatch, capsys, "patch")
+        assert code == 0
+        assert _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
+        assert _git(remote, "branch", "--list", "release") == ""
+
+    def test_only_the_new_tag_is_pushed(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "tag", "-a", "my-scratch-tag", "-m", "not for the remote")
+        code, _ = _json(monkeypatch, capsys, "patch")
+        assert code == 0 and _git(remote, "tag", "--list") == "v1.0.1"
+
+    def test_no_upstream_stops_before_anything_is_written(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "branch", "--unset-upstream")
+        head = _git(work, "rev-parse", "HEAD")
+        code, result = _json(monkeypatch, capsys, "patch")
+        assert code == 6 and result["error"]["code"] == "no_upstream"
+        assert "git push -u origin main" in result["error"]["hint"]
+        assert _git(work, "rev-parse", "HEAD") == head and _git(work, "tag", "--list") == ""
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        code, _ = _json(monkeypatch, capsys, "patch", "--no-push")
+        assert code == 0
+
+    def test_auto_setup_remote_pushes_and_sets_the_upstream(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "branch", "--unset-upstream")
+        _git(work, "config", "push.autoSetupRemote", "true")
+        code, _ = _json(monkeypatch, capsys, "patch")
+        assert code == 0 and _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
+        assert _git(work, "config", "branch.main.merge") == "refs/heads/main"
+
+
+class TestCiCheckout:
+    def test_a_detached_checkout_releases_the_branch_the_ci_names(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _git(work, "checkout", "-q", "--detach")
+        _git(work, "update-ref", "-d", "refs/heads/main")   # a CI clone often has no local branch
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        monkeypatch.setenv("CI", "true")
+        monkeypatch.setenv("BITBUCKET_BRANCH", "main")
+        code, out, err = _cli(monkeypatch, capsys, "release", "patch", "--sync", "--retry", "1", "--json")
+        assert code == 0 and json.loads(out)["push"]["pushed"]
+        assert "releasing main (from BITBUCKET_BRANCH)" in err
+        assert _git(work, "symbolic-ref", "--short", "HEAD") == "main"
+        assert _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
+
+    def test_a_pull_request_run_stops_before_anything_is_written(self, ci_repo, monkeypatch, capsys):
+        work, _ = ci_repo
+        _git(work, "checkout", "-q", "--detach")
+        for name, value in (("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_HEAD_REF", "feature"),
+                            ("GITHUB_REF_TYPE", "branch"), ("GITHUB_REF_NAME", "12/merge")):
+            monkeypatch.setenv(name, value)
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--sync")
+        assert code == 6 and result["error"]["code"] == "detached_head"
+        assert "pull request" in result["error"]["message"]
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+
+    @pytest.mark.parametrize("env, branch", [
+        ({"CI": "true", "GITHUB_ACTIONS": "true", "GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": "main"}, "main"),
+        ({"CI": "true", "GITHUB_ACTIONS": "true", "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v1.0.0"}, None),
+        ({"CI": "true", "CI_COMMIT_BRANCH": "develop"}, "develop"),
+        ({"CI": "true", "CI_COMMIT_TAG": "v1.0.0"}, None),
+        ({"CI": "true", "CI_MERGE_REQUEST_IID": "4", "CI_COMMIT_BRANCH": "feature"}, None),
+        ({"TF_BUILD": "True", "BUILD_SOURCEBRANCH": "refs/heads/release/2.x"}, "release/2.x"),
+        ({"JENKINS_URL": "https://ci.example.com", "GIT_BRANCH": "origin/main"}, "main"),
+        ({"JENKINS_URL": "https://ci.example.com", "BRANCH_NAME": "PR-3", "CHANGE_ID": "3"}, None),
+        ({"BUILDKITE": "true", "BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "false"}, "main"),
+        ({"BUILDKITE": "true", "BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "7"}, None),
+        ({"CI": "true", "CIRCLE_BRANCH": "main"}, "main"),
+        ({"BUMP2V_BRANCH": "refs/heads/trunk"}, "trunk"),
+        ({}, None),
+    ])
+    def test_the_branch_each_ci_names(self, monkeypatch, env, branch):
+        for name in ("CI", "GITHUB_ACTIONS"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        assert bump2v_main._ci_branch()[0] == branch
+
+
+class TestPushFailures:
+    def test_a_network_failure_is_tried_again(self, repo, tmp_path, monkeypatch, capsys):
+        work, remote = repo
+        marker = (tmp_path / "failed-once").as_posix()
+        _hook(remote, f'if [ ! -e "{marker}" ]; then touch "{marker}"; '
+                      'echo "error: RPC failed; HTTP 503" >&2; exit 1; fi\nexit 0\n')
+        monkeypatch.setattr(bump2v_main.time, "sleep", lambda seconds: None)
+        code, result = _json(monkeypatch, capsys, "patch")
+        assert code == 0 and result["push"]["pushed"]
+        assert _git(remote, "tag", "--list") == "v1.0.1"
+
+    def test_a_branch_rule_says_which_rule_and_what_to_do(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _hook(remote, "echo 'error: GH013: Repository rule violations found for refs/heads/main.' >&2\n"
+                      "echo '- Changes must be made through a pull request.' >&2\nexit 1\n")
+        code, result = _json(monkeypatch, capsys, "patch")
+        error = result["error"]
+        assert code == 6 and error["code"] == "push_failed" and error["reason"] == "protected_branch"
+        assert "GH013" in error["message"] and "bypass list" in error["hint"]
+        assert not error["retryable"]
+        assert "git push --atomic origin HEAD:refs/heads/main refs/tags/v1.0.1" in error["hint"]
+        assert "git tag -d v1.0.1 && git reset --keep HEAD~1" in error["hint"]
+
+    def test_a_tag_the_remote_refused_is_reported_then_flagged(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _git(remote, "config", "receive.advertiseAtomic", "false")
+        _hook(remote, "while read old new ref; do case $ref in refs/tags/*) "
+                      "echo 'tags are locked' >&2; exit 1;; esac; done\nexit 0\n")
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--sync")
+        assert code == 6 and result["error"]["reason"] == "tag_not_pushed"
+        assert "git push origin refs/tags/v1.0.1" in result["error"]["hint"]
+        assert _git(remote, "log", "-1", "--format=%s", "main").startswith("Bump version: 1.0.0")
+        code, out, err = _cli(monkeypatch, capsys, "release", "patch", "--sync")
+        assert code == 7
+        assert "its tag v1.0.1 isn't on origin" in err and "git push origin refs/tags/v1.0.1" in err
+
+    def test_sync_tries_a_failed_fetch_again(self, ci_repo, monkeypatch, capsys):
+        real_git, failed = bump2v_main._git, []
+
+        def flaky(*args):
+            if args[0] == "fetch" and not failed:
+                failed.append(args)
+                return subprocess.CompletedProcess(args, 128, "", "fatal: Could not resolve host: h\n")
+            return real_git(*args)
+
+        monkeypatch.setattr(bump2v_main, "_git", flaky)
+        monkeypatch.setattr(bump2v_main.time, "sleep", lambda seconds: None)
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--sync")
+        assert code == 0 and failed and result["push"]["pushed"]
+
+    @pytest.mark.parametrize("stderr, reason", [
+        ("remote: error: GH006: Protected branch update failed for refs/heads/main.", "protected_branch"),
+        ("remote: - Commits must have verified signatures.\n"
+         "remote: error: GH013: Repository rule violations found for refs/heads/main.", "unsigned_commits"),
+        ("remote: GitLab: You are not allowed to push code to protected branches on this project.",
+         "protected_branch"),
+        ("remote: Permission to o/r.git denied to github-actions[bot].\nfatal: unable to access "
+         "'https://github.com/o/r/': The requested URL returned error: 403", "permission_denied"),
+        ("fatal: unable to access 'https://h/': Could not resolve host: h", "unreachable"),
+        ("error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502", "unreachable"),
+        (" ! [rejected]        main -> main (fetch first)", "remote_ahead"),
+        (" ! [rejected]        v1.0.1 -> v1.0.1 (already exists)", "tag_exists"),
+        ("error: something else entirely", None),
+    ])
+    def test_why_a_push_failed(self, stderr, reason):
+        assert bump2v_main._push_error(stderr)[0] == reason
+
+
+class TestClearerStops:
+    def test_auto_reads_a_config_named_with_equals(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        (work / ".bumpversion.cfg").rename(work / "release.cfg")
+        cfg = work / "release.cfg"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace(
+            "tag = True\n", "tag = True\ntag_name = rel-{new_version}\n"), encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-q", "-m", "chore: move the config")
+        _git(work, "tag", "rel-1.0.0", "HEAD~2")
+        _commit(work, "a.txt", "feat: a feature")
+        code, result = _json(monkeypatch, capsys, "plan", "auto", "--config-file=release.cfg")
+        assert code == 0 and result["auto"]["since"] == "rel-1.0.0" and result["new_version"] == "1.1.0"
+
+    def test_drift_names_the_version_the_file_has(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        (work / "VERSION").write_text("1.0.9\n", encoding="utf-8")
+        _git(work, "commit", "-q", "-am", "fix: edited by hand")
+        code, result = _json(monkeypatch, capsys, "patch")
+        assert code == 4 and "(it has 1.0.9 there)" in result["error"]["message"]
+        code, out, _ = _cli(monkeypatch, capsys, "check")
+        assert code == 4 and "has 1.0.9, not 1.0.0" in out

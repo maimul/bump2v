@@ -3,18 +3,22 @@
 Any CI that can run a shell can release with bump2v: install it (`pip install "bump2v>=1.11,<2"`)
 or run the job in the [container image](#the-container-image). A release job needs five things.
 
-1. **The full history and the tags**, so `auto` can find the last release. A shallow clone
-   makes `auto` fail (exit 1) instead of guessing.
+1. **The full history and the tags**, so `auto` can find the last release. From 1.14, bump2v
+   fetches what a shallow clone lacks; when it can't, `auto` fails (exit 1) instead of guessing.
 2. **A branch checked out, tracking the remote branch.** Many CIs start on a detached commit.
+   From 1.14, bump2v puts the branch back itself on GitLab, Bitbucket, Jenkins, Azure
+   Pipelines, CircleCI, Buildkite, Travis CI and Drone; on any other CI, set `BUMP2V_BRANCH`
+   to the branch name. It refuses pull request runs, which check out a merge commit.
 3. **Credentials that can push** the branch and tags.
 4. **One release at a time per branch**: your CI's concurrency, lock or queue setting.
 5. **No loop.** The version commit's own pipeline finds the tip already released (`--sync`
    exits 7) and does nothing; to skip that pipeline, add `[skip ci]` to `message` in the config.
 
-The release step, with `BRANCH` and `COMMIT` taken from your CI's variables:
+The release step. Before 1.14, or on a CI bump2v doesn't know, first check out the branch,
+with `BRANCH` and `COMMIT` taken from your CI's variables:
 
 ```sh
-git checkout -B "$BRANCH" "$COMMIT"
+git checkout -B "$BRANCH" "$COMMIT"                  # not needed from 1.14 on the CIs above
 git config "branch.$BRANCH.remote" origin
 git config "branch.$BRANCH.merge" "refs/heads/$BRANCH"
 

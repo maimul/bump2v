@@ -19,13 +19,14 @@ EXIT_NOTHING_TO_RELEASE = 7
 
 # Bump this when the --json shape changes: minor for added fields, major for
 # removed or renamed ones.
-FORMAT_VERSION = "1.3"
+FORMAT_VERSION = "1.4"
 
 
 class Failure(Exception):
     """An expected failure, with a stable code and a hint for what to do next."""
 
-    def __init__(self, exit_code, code, message, hint=None, retryable=False, details=None):
+    def __init__(self, exit_code, code, message, hint=None, retryable=False, details=None,
+                 reason=None):
         super().__init__(message)
         self.exit_code = exit_code
         self.code = code
@@ -34,14 +35,19 @@ class Failure(Exception):
         self.retryable = retryable
         # Extra result fields for --json (e.g. the per-file results of a failed check).
         self.details = details or {}
+        # Why a push failed (protected_branch, permission_denied, ...); only push failures set it.
+        self.reason = reason
 
     def as_dict(self):
-        return {
+        error = {
             "code": self.code,
             "message": self.message,
             "hint": self.hint,
             "retryable": self.retryable,
         }
+        if self.reason:
+            error["reason"] = self.reason
+        return error
 
 
 def _print(text, stream):

@@ -187,7 +187,29 @@ def _last_release(config):
     return None, None
 
 
-def _detect_bump_level(args=()):
+def _default_remote():
+    """The remote the checked-out branch tracks, else origin, else the only remote."""
+    branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    remote = _git("config", f"branch.{branch}.remote").stdout.strip() if branch else ""
+    remotes = _git("remote").stdout.split()
+    if remote and remote != ".":
+        return remote
+    return "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
+
+
+def _unshallow(out, why):
+    """Fetch the rest of a shallow clone's history and its tags. True when it did."""
+    if _git("rev-parse", "--is-shallow-repository").stdout.strip() != "true":
+        return False
+    remote = _default_remote()
+    if not remote or _git("fetch", "--quiet", "--unshallow", "--tags", remote).returncode != 0:
+        return False
+    if out:
+        out.say(f"This clone was shallow, so bump2v fetched the full history from {remote} {why}.")
+    return True
+
+
+def _detect_bump_level(args=(), out=None):
     """
     Analyze git commits since the last release using Conventional Commits.
 
@@ -196,21 +218,29 @@ def _detect_bump_level(args=()):
     commit followed the spec). Raises Failure when there is nothing new to release,
     or when a shallow clone hides the last release.
     """
-    since, label = _last_release(_light_config(list(args)))
+    config = _light_config(list(args))
+    since, label = _last_release(config)
+    if since is None and _unshallow(out, "to find the last release"):
+        since, label = _last_release(config)
     if since is None:
         if _git("rev-parse", "--is-shallow-repository").stdout.strip() == "true":
             raise Failure(
                 EXIT_ERROR, "shallow_clone",
                 "This is a shallow clone, so the last release can't be found and `auto` "
                 "can't tell which commits are new.",
-                hint="Fetch the full history: actions/checkout with fetch-depth: 0, "
-                     "or git fetch --unshallow --tags.",
+                hint="bump2v couldn't fetch the rest itself. Fetch the full history: "
+                     "actions/checkout with fetch-depth: 0, or git fetch --unshallow --tags.",
             )
         return {"level": "patch", "since": None, "commits": [], "conventional": False}
 
     log = _git("log", f"{since}..HEAD", "--format=%B%x00")
     if log.returncode != 0:
-        return {"level": "patch", "since": since, "commits": [], "conventional": False}
+        raise Failure(
+            EXIT_ERROR, "git_failed",
+            f"git log {since}..HEAD failed, so `auto` can't tell which commits are new: "
+            f"{log.stderr.strip()}",
+            hint="Pass the part instead (bump2v patch), or fix what git reported.",
+        )
 
     messages = [m.strip() for m in log.stdout.split("\x00") if m.strip()]
     if not messages:
@@ -309,6 +339,9 @@ def _light_config(args):
     explicit = None
     if "--config-file" in args and args.index("--config-file") + 1 < len(args):
         explicit = args[args.index("--config-file") + 1]
+    for arg in args:
+        if arg.startswith("--config-file="):
+            explicit = arg.partition("=")[2]
     try:
         config_file = core._determine_config_file(explicit)
         if config_file.endswith(".toml"):
@@ -354,7 +387,7 @@ def _resolve_auto(args, out):
     """Replace a positional `auto` with the level Conventional Commits point to."""
     for i in _positional_indexes(args):
         if args[i] == "auto":
-            auto = _detect_bump_level(args)
+            auto = _detect_bump_level(args, out)
             _report_auto(out, auto)
             return args[:i] + [auto["level"]] + args[i + 1:], auto
         break
@@ -451,8 +484,14 @@ def _sync(out, args):
     merge = _git("config", f"branch.{branch}.merge").stdout.strip()
     remote_branch = merge.removeprefix("refs/heads/") if merge.startswith("refs/heads/") else branch
     tip = f"{remote}/{remote_branch}"
-    fetch = _git("fetch", "--quiet", "--tags", remote,
-                 f"+refs/heads/{remote_branch}:refs/remotes/{tip}")
+    for attempt in range(1, _PUSH_TRIES + 1):
+        fetch = _git("fetch", "--quiet", "--tags", remote,
+                     f"+refs/heads/{remote_branch}:refs/remotes/{tip}")
+        if fetch.returncode == 0 or _push_error(fetch.stderr)[0] != "unreachable" \
+                or attempt == _PUSH_TRIES:
+            break
+        out.say(f"Couldn't reach {remote}; trying again ({attempt}/{_PUSH_TRIES - 1}).")
+        time.sleep(3 * attempt)
     if fetch.returncode != 0:
         raise Failure(EXIT_ERROR, "fetch_failed",
                       f"git fetch {remote} {remote_branch} failed: {fetch.stderr.strip()}",
@@ -472,8 +511,34 @@ def _sync(out, args):
 
     subject = _git("log", "-1", "--format=%s").stdout.strip()
     if _version_commit_regex(args).match(subject):
+        missing = _missing_release_tag(args, remote)
+        if missing:
+            name, version, local = missing
+            fix = (f"push it: git push {remote} refs/tags/{name}" if local
+                   else "tag it: bump2v --tag-only")
+            out.say(f"warning: {branch} is at the version commit for {version}, but its tag "
+                    f"{name} isn't on {remote}. A push that landed the commit but not the tag "
+                    f"leaves this; {fix}")
         raise Failure(EXIT_NOTHING_TO_RELEASE, "already_released",
                       f"{branch} is already at a version commit ({subject}). Nothing to release.")
+
+
+def _missing_release_tag(args, remote):
+    """(tag, version, in this clone) when tagging is on and `remote` hasn't got the tag for
+    current_version."""
+    config = _light_config(args)
+    tags_on = configparser.RawConfigParser.BOOLEAN_STATES.get(
+        str(config.get("tag", "False")).strip().lower(), False)
+    template = config.get("tag_name", "v{new_version}")
+    current = config.get("current_version")
+    if not tags_on or not current or _PLACEHOLDER.findall(template) != ["{new_version}"]:
+        return None
+    name = template.replace("{new_version}", str(current))
+    listed = _git("ls-remote", "--tags", remote, f"refs/tags/{name}")
+    if listed.returncode != 0 or listed.stdout.strip():
+        return None
+    local = _git("rev-parse", "-q", "--verify", f"refs/tags/{name}").returncode == 0
+    return name, str(current), local
 
 
 def _undo_local_release(before, after):
@@ -554,9 +619,58 @@ def _payload(plan, part, auto, push_enabled, before=None, after=None, pushed=Fal
 
 _UNREACHABLE = ("could not resolve host", "couldn't resolve host", "connection refused",
                 "connection timed out", "operation timed out", "network is unreachable",
-                "no route to host", "failed to connect", "connection reset")
+                "no route to host", "failed to connect", "connection reset",
+                "the remote end hung up unexpectedly", "rpc failed", "early eof",
+                "unexpected disconnect", "returned error: 500", "returned error: 502",
+                "returned error: 503", "returned error: 504", "internal server error",
+                "bad gateway", "service unavailable", "gateway time-out", "gateway timeout",
+                "tls connection", "ssl_read", "gnutls")
 _REFUSED = ("permission", "denied", "403", "401", "authentication", "could not read username",
             "terminal prompts disabled", "host key verification failed")
+# Branch rules, by host: GitHub's classic protection (GH006) and rulesets (GH013), GitLab's
+# protected branches, Bitbucket's branch restrictions, and Azure DevOps branch policies.
+_PROTECTED = ("gh006", "gh013", "protected branch", "repository rule violations",
+              "changes must be made through a pull request", "required status check",
+              "not allowed to push code to protected branches", "branch restriction",
+              "tf402455", "pushes to this branch are not permitted", "cannot update this protected ref")
+_UNSIGNED = ("must have verified signatures", "must have valid signatures", "unsigned commit",
+             "commits must be signed", "signature verification")
+
+
+def _push_error(stderr, stdout=""):
+    """Why a push failed, from what git printed: (reason, the line that says so).
+
+    reason is remote_ahead, tag_exists, unsigned_commits, protected_branch, no_upstream,
+    no_remote, permission_denied, unreachable or None (anything else).
+    """
+    text = f"{stdout}\n{stderr}"
+    lines = [line.strip() for line in text.splitlines()
+             if line.strip() and not line.startswith("To ") and line.strip() not in ("remote:", "Done")]
+    lowered = text.lower()
+
+    def said(markers):
+        for line in lines:
+            if any(marker in line.lower() for marker in markers):
+                return line.removeprefix("remote: ").strip()
+        return lines[0] if lines else "no reason given"
+
+    if "[rejected]" in text and "(already exists)" in text:
+        return "tag_exists", said(("already exists",))
+    if any(marker in lowered for marker in _UNSIGNED):
+        return "unsigned_commits", said(_UNSIGNED)
+    if any(marker in lowered for marker in _PROTECTED):
+        return "protected_branch", said(_PROTECTED)
+    if "[rejected]" in text and ("fetch first" in text or "non-fast-forward" in text):
+        return "remote_ahead", said(("fetch first", "non-fast-forward"))
+    if "has no upstream branch" in lowered:
+        return "no_upstream", said(("no upstream",))
+    if "no configured push destination" in lowered or "does not appear to be a git repository" in lowered:
+        return "no_remote", said(("push destination", "not appear"))
+    if any(marker in lowered for marker in _REFUSED):
+        return "permission_denied", said(_REFUSED)
+    if any(marker in lowered for marker in _UNREACHABLE):
+        return "unreachable", said(_UNREACHABLE)
+    return None, lines[0] if lines else "no reason given"
 
 
 def _push_preflight():
@@ -583,26 +697,24 @@ def _push_preflight():
                 "message": "The remote didn't answer within 30 seconds, so the push wasn't tested."}
     if push.returncode == 0:
         return {"ok": True, "code": None, "message": None}
-    said = next((line.strip() for line in push.stderr.splitlines()
-                 if line.strip() and not line.startswith("To ")), "no reason given")
-    lowered = push.stderr.lower()
-    if "[rejected]" in push.stdout and ("fetch first" in push.stdout or "non-fast-forward" in push.stdout):
+    reason, said = _push_error(push.stderr, push.stdout)
+    if reason == "remote_ahead":
         return {"ok": False, "code": "remote_ahead",
                 "message": f"The remote branch has commits that {branch} doesn't, so the push "
                            "would be rejected. Bump with --sync (or --retry 3 in CI) to start "
                            "from the remote tip."}
-    if "has no upstream branch" in lowered:
+    if reason == "no_upstream":
         return {"ok": False, "code": "no_upstream",
                 "message": f"{branch} has no upstream branch, so the push would fail. Set one "
                            f"(git branch --set-upstream-to origin/{branch}), or pass --no-push."}
-    if "no configured push destination" in lowered:
+    if reason == "no_remote":
         return {"ok": False, "code": "no_remote",
                 "message": "There is no remote to push to. Add one, or pass --no-push."}
-    if any(marker in lowered for marker in _REFUSED):
+    if reason in ("permission_denied", "protected_branch", "unsigned_commits"):
         return {"ok": False, "code": "push_refused",
                 "message": f"The remote refused a test push ({said}). Check that this identity "
                            "may push (in GitHub Actions: permissions: contents: write)."}
-    if any(marker in lowered for marker in _UNREACHABLE):
+    if reason == "unreachable":
         return {"ok": False, "code": "remote_unreachable",
                 "message": f"Couldn't reach the remote ({said}), so the push wasn't tested."}
     return {"ok": False, "code": "push_check_failed",
@@ -664,12 +776,16 @@ def cmd_plan(args, opts, out):
 
 
 def cmd_bump(args, opts, out):
+    if opts["push"] is not False or opts["sync"] or opts["retry"]:
+        _attach_ci_branch(out)
     if "--tag-only" in args:
         _guard_version_commit()
+        push = opts["push"] is not False
+        target = _require_push_target(push) if Git.is_usable() else None
         before = _git_state()
         _core_call(core.main, args)
         after = _git_state()
-        pushed = _push_if_needed(out, opts["push"] is not False, False, before, after)
+        pushed = _push_if_needed(out, push, False, before, after, target)
         return {"tag": {"created": sorted(after[1] - before[1])}, "push": {"pushed": pushed}}
 
     attempts = 1 + opts["retry"]
@@ -710,6 +826,9 @@ def _bump_once(args, opts, out, sync, attempt):
     plan = _core_call(core.compute_plan, args)
     _check_tag_is_free(plan)
     push = _push_enabled(plan, opts)
+    target = None
+    if push and plan.vcs is Git and not plan.args.dry_run and (plan.args.commit or plan.args.tag):
+        target = _require_push_target(push)
 
     out.say(f"Bumping to version: {plan.args.new_version}",
             f"📦 Bumping to version: {plan.args.new_version}")
@@ -724,9 +843,9 @@ def _bump_once(args, opts, out, sync, attempt):
                 f"Yay! 😺🎉 Bump version accepted. {okay}")
 
     try:
-        pushed = _push_if_needed(out, push, plan.args.dry_run, before, after)
+        pushed = _push_if_needed(out, push, plan.args.dry_run, before, after, target)
     except Failure as failure:
-        if failure.code == "push_rejected" and sync:
+        if sync and (failure.code == "push_rejected" or failure.reason == "unreachable"):
             _undo_local_release(before, after)
             raise _Retry(failure) from failure
         raise
@@ -745,7 +864,161 @@ def _bump_once(args, opts, out, sync, attempt):
     return payload
 
 
-def _push_if_needed(out, push, dry_run, before, after):
+class _Target:
+    """Where a release is pushed: the remote, the branch there, and whether to set it as
+    the upstream (push.autoSetupRemote)."""
+
+    def __init__(self, remote, branch, set_upstream=False):
+        self.remote, self.branch, self.set_upstream = remote, branch, set_upstream
+
+    def refspecs(self, tags):
+        return [f"HEAD:refs/heads/{self.branch}", *(f"refs/tags/{tag}" for tag in tags)]
+
+    def command(self, tags):
+        return " ".join(["git push --atomic", self.remote, *self.refspecs(tags)])
+
+
+def _push_target(branch):
+    """Where `git push` would send `branch`, or None when it has nowhere to go.
+
+    The push names its refs (HEAD:refs/heads/<branch> and the new tag), so it doesn't
+    depend on push.default or --follow-tags, which skips lightweight tags (tag_message
+    left empty) and would push other annotated tags lying around.
+    """
+    remote = _git("config", f"branch.{branch}.remote").stdout.strip()
+    merge = _git("config", f"branch.{branch}.merge").stdout.strip()
+    push_remote = (_git("config", f"branch.{branch}.pushRemote").stdout.strip()
+                   or _git("config", "remote.pushDefault").stdout.strip())
+    push_default = _git("config", "push.default").stdout.strip()
+    if remote and remote != "." and merge.startswith("refs/heads/"):
+        if push_remote and push_remote != remote:
+            return _Target(push_remote, branch)  # a fork setup: same-named branch there
+        if push_default == "current":
+            return _Target(remote, branch)
+        return _Target(remote, merge.removeprefix("refs/heads/"))
+    remotes = _git("remote").stdout.split()
+    fallback = push_remote or ("origin" if "origin" in remotes
+                               else remotes[0] if len(remotes) == 1 else None)
+    auto_setup = _git("config", "--bool", "push.autoSetupRemote").stdout.strip() == "true"
+    if fallback and (auto_setup or push_default == "current"):
+        return _Target(fallback, branch, set_upstream=auto_setup)
+    return None
+
+
+# Pull and merge request runs check out a merge commit, never the branch to release.
+_CI_PULL_REQUEST = (
+    ("GITHUB_HEAD_REF", None), ("CI_MERGE_REQUEST_IID", None), ("BITBUCKET_PR_ID", None),
+    ("CHANGE_ID", None), ("SYSTEM_PULLREQUEST_PULLREQUESTID", None), ("CIRCLE_PR_NUMBER", None),
+    ("BUILDKITE_PULL_REQUEST", "false"), ("TRAVIS_PULL_REQUEST", "false"),
+    ("DRONE_PULL_REQUEST", None), ("CI_COMMIT_PULL_REQUEST", None),
+)
+
+
+_CI_TAG = ("CI_COMMIT_TAG", "BITBUCKET_TAG", "TAG_NAME", "CIRCLE_TAG", "BUILDKITE_TAG",
+           "TRAVIS_TAG", "DRONE_TAG")
+
+
+def _ci_branch():
+    """(branch, variable) for the branch this CI run is for, when the CI says so; else
+    (None, None). BUMP2V_BRANCH names it on any CI. (None, "pull_request") on a pull or
+    merge request run."""
+    env = os.environ
+    if env.get("BUMP2V_BRANCH"):
+        return env["BUMP2V_BRANCH"].removeprefix("refs/heads/"), "BUMP2V_BRANCH"
+    if not any(env.get(name) for name in ("CI", "JENKINS_URL", "TF_BUILD", "BUILDKITE")):
+        return None, None
+    for name, not_set in _CI_PULL_REQUEST:
+        value = env.get(name, "")
+        if value and value != not_set:
+            return None, "pull_request"
+    if any(env.get(name) for name in _CI_TAG):
+        return None, None  # a tag build: there is no branch to release
+    if env.get("GITHUB_ACTIONS"):
+        if env.get("GITHUB_REF_TYPE") == "branch" and env.get("GITHUB_REF_NAME"):
+            return env["GITHUB_REF_NAME"], "GITHUB_REF_NAME"
+        return None, None
+    if env.get("BUILD_SOURCEBRANCH", "").startswith("refs/heads/"):  # Azure Pipelines
+        return env["BUILD_SOURCEBRANCH"].removeprefix("refs/heads/"), "BUILD_SOURCEBRANCH"
+    for name in ("CI_COMMIT_BRANCH", "BITBUCKET_BRANCH", "BRANCH_NAME", "CIRCLE_BRANCH",
+                 "BUILDKITE_BRANCH", "TRAVIS_BRANCH", "DRONE_BRANCH"):
+        if env.get(name):
+            return env[name], name
+    if env.get("GIT_BRANCH"):  # Jenkins without a multibranch job: origin/main
+        branch = env["GIT_BRANCH"].removeprefix("refs/heads/")
+        remotes = _git("remote").stdout.split()
+        first, _, rest = branch.partition("/")
+        return (rest if rest and (first in remotes or first == "origin") else branch), "GIT_BRANCH"
+    return None, None
+
+
+def _attach_ci_branch(out):
+    """Most CI systems check out the commit of a run with a detached HEAD. Put the branch
+    the CI names back on it (tracking origin/<branch>), so the release can be pushed."""
+    if _git("symbolic-ref", "-q", "HEAD").returncode == 0:
+        return
+    branch, source = _ci_branch()
+    if source == "pull_request":
+        raise Failure(
+            EXIT_PUSH_FAILED, "detached_head",
+            "This is a pull request run: the CI checked out a merge commit, which isn't a "
+            "branch a release can be pushed to. Nothing was changed.",
+            hint="Release when the pull request is merged (on push to the branch), and run "
+                 "`bump2v check` or `bump2v plan auto` on pull requests instead.",
+        )
+    if not branch:
+        return
+    if _git("check-ref-format", "--branch", branch).returncode != 0:
+        return
+    head = _git("rev-parse", "HEAD").stdout.strip()
+    existing = _git("rev-parse", "-q", "--verify", f"refs/heads/{branch}")
+    if existing.returncode == 0 and existing.stdout.strip() != head:
+        raise Failure(
+            EXIT_PUSH_FAILED, "detached_head",
+            f"HEAD is detached, and the local branch {branch} ({source}) points at another "
+            "commit, so bump2v won't move it. Nothing was changed.",
+            hint=f"Check out {branch} before bumping (git checkout {branch}).",
+        )
+    if _git("checkout", "-q", "-B", branch).returncode != 0:
+        return
+    remotes = _git("remote").stdout.split()
+    remote = "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
+    if remote and not _git("config", f"branch.{branch}.merge").stdout.strip():
+        _git("config", f"branch.{branch}.remote", remote)
+        _git("config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+    out.say(f"HEAD was detached at {head[:7]}; releasing {branch} (from {source}).")
+
+
+def _require_push_target(push):
+    """Before anything is written: where the release will be pushed, or a Failure that
+    says what to fix. None when it won't be pushed."""
+    if not push:
+        return None
+    branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if not branch:
+        raise Failure(
+            EXIT_PUSH_FAILED, "detached_head",
+            "HEAD is detached, so there is no branch to push a release to. Nothing was changed.",
+            hint="Check out the branch to release. On a CI that checks out a detached commit, "
+                 "set BUMP2V_BRANCH to the branch name. In GitHub Actions, release on push "
+                 "events, not pull_request. Or pass --no-push.",
+        )
+    target = _push_target(branch)
+    if target is None:
+        if not _git("remote").stdout.split():
+            raise Failure(EXIT_PUSH_FAILED, "no_remote",
+                          "There is no remote to push the release to. Nothing was changed.",
+                          hint="Add one (git remote add origin <url>), or pass --no-push.")
+        raise Failure(
+            EXIT_PUSH_FAILED, "no_upstream",
+            f"{branch} has no upstream branch, so bump2v doesn't know where to push the "
+            "release. Nothing was changed.",
+            hint=f"Push the branch once with git push -u origin {branch} (or set it: git branch "
+                 f"--set-upstream-to origin/{branch}), or pass --no-push.",
+        )
+    return target
+
+
+def _push_if_needed(out, push, dry_run, before, after, target=None):
     # Push only what this run created: a dry run, `commit = False` or `--no-commit`
     # leaves HEAD and the tags unchanged, and pushing then would publish unrelated
     # local commits.
@@ -755,60 +1028,114 @@ def _push_if_needed(out, push, dry_run, before, after):
     if after == before:
         out.say("Nothing was committed or tagged, so nothing to push.")
         return False
+    tags = sorted(after[1] - before[1])
     if not push:
-        out.say("Not pushing (push is off). Push later with: git push --atomic --follow-tags")
+        out.say("Not pushing (push is off). Push later with: "
+                + (target.command(tags) if target else "git push --atomic --follow-tags"))
         return False
-    if _git("symbolic-ref", "-q", "HEAD").returncode != 0:
-        raise Failure(
-            EXIT_PUSH_FAILED, "detached_head",
-            "Committed and tagged, but HEAD is detached, so there is no branch to push.",
-            hint="Check out a branch before bumping (in GitHub Actions, pull_request "
-                 "events check out a detached merge commit), or pass --no-push.",
-        )
-    ok, rejected = _push_branch_and_tags()
-    if rejected:
+    target = target or _require_push_target(push)
+    status, reason, said = _push_branch_and_tags(out, target, tags)
+    if status == "ok":
+        out.say("Pushed.", f"Yay! 😺🎉 Push successful. {okay}")
+        return True
+    if status == "rejected":
         raise Failure(
             EXIT_PUSH_FAILED, "push_rejected",
             "The remote branch moved on (another run or person pushed first), so the push "
             "was rejected. The version commit and tag are local only.",
             hint="Run again with --sync (or --retry 3 in CI), which bumps from the remote tip.",
-            retryable=True,
+            retryable=True, reason="remote_ahead",
         )
-    if not ok:
+    where = f"{target.remote}/{target.branch}"
+    if status == "tags_failed":
         raise Failure(
             EXIT_PUSH_FAILED, "push_failed",
-            "Failed to push changes to the remote repository. The version commit and "
-            "tag are local; push them manually.",
-            hint="Fix what git reported above (credentials, a branch rule), then push "
-                 "with `git push --atomic --follow-tags`.",
-            retryable=True,
+            f"The version commit is on {where}, but its tag didn't get there ({said}).",
+            hint="Push the tag: git push " + " ".join([target.remote, *target.refspecs(tags)[1:]]),
+            retryable=True, reason="tag_not_pushed",
         )
-    out.say("Pushed.", f"Yay! 😺🎉 Push successful. {okay}")
-    return True
+    undo = " && ".join([f"git tag -d {' '.join(tags)}"] * bool(tags)
+                       + ["git reset --keep HEAD~1"] * (after[0] != before[0]))
+    local = (f"Nothing reached {target.remote}; the version commit and tag are local. Push "
+             f"them once that's fixed ({target.command(tags)}), or undo them ({undo}).")
+    if reason == "protected_branch":
+        message, hint = (
+            f"A branch rule on {where} doesn't let this identity push ({said}).",
+            "Add the identity that releases to the rule's bypass list (GitHub: the ruleset's "
+            "bypass list, or a GitHub App or deploy key on it; GitLab: Settings > Repository > "
+            "Protected branches; Bitbucket: the branch restriction's exempt users). "
+            + local)
+    elif reason == "unsigned_commits":
+        message, hint = (
+            f"{where} accepts only signed commits, and the version commit isn't signed ({said}).",
+            "Give the identity that releases a signing key the host knows (git config "
+            "commit.gpgsign true; for tags, sign_tags = True), or add it to the rule's bypass "
+            "list. " + local)
+    elif reason == "permission_denied":
+        message, hint = (
+            f"{target.remote} refused the push: this identity may not push ({said}).",
+            "In GitHub Actions, give the job permissions: contents: write. On GitLab, push with "
+            "a token that has write_repository. Elsewhere, check the credentials git uses. "
+            + local)
+    elif reason == "tag_exists":
+        message, hint = (
+            f"The tag is already on {target.remote} ({said}), though not in this clone.",
+            "current_version is behind the last release: fetch the tags (git fetch --tags) and "
+            "run `bump2v check`. " + local)
+    elif reason == "unreachable":
+        message, hint = (f"Couldn't reach {target.remote} after 3 tries ({said}).", local)
+    else:
+        message, hint = (f"The push to {where} failed ({said}).",
+                         "Fix what git reported above. " + local)
+    raise Failure(EXIT_PUSH_FAILED, "push_failed", message, hint=hint,
+                  retryable=reason == "unreachable", reason=reason)
 
 
-def _push_branch_and_tags():
+_PUSH_TRIES = 3
+
+
+def _run_push(out, command):
+    """Run a push, trying again (up to 3 tries) when the network or the host failed."""
+    for attempt in range(1, _PUSH_TRIES + 1):
+        push = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace")
+        sys.stderr.write(push.stdout + push.stderr)
+        if push.returncode == 0:
+            return push, None, None
+        reason, said = _push_error(push.stderr, push.stdout)
+        if reason != "unreachable" or attempt == _PUSH_TRIES:
+            return push, reason, said
+        out.say(f"Couldn't reach the remote ({said}); trying again ({attempt}/{_PUSH_TRIES - 1}).")
+        time.sleep(3 * attempt)
+    return push, reason, said  # pragma: no cover
+
+
+def _push_branch_and_tags(out, target, tags):
     """Push the branch and its new tag together, or neither.
 
     A plain `git push --follow-tags` sends the tag even when the branch is rejected
     (another run pushed first, a branch rule), leaving a tag on the remote for a
     commit that isn't on any branch; the next bump to that version then fails.
 
-    Returns (ok, rejected): rejected means the remote branch moved on (non-fast-forward).
+    Returns (status, reason, said): status is ok, rejected (the remote branch moved on),
+    tags_failed (the branch landed, its tag didn't) or failed.
     """
-    push = subprocess.run(["git", "push", "--atomic", "--follow-tags"],
-                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-    sys.stderr.write(push.stderr)
+    base = ["git", "push"] + (["--set-upstream"] if target.set_upstream else [])
+    refspecs = target.refspecs(tags)
+    push, reason, said = _run_push(out, [*base, "--atomic", target.remote, *refspecs])
     if push.returncode == 0:
-        return True, False
+        return "ok", None, None
     if "does not support --atomic" not in push.stderr:
-        rejected = "[rejected]" in push.stderr and (
-            "fetch first" in push.stderr or "non-fast-forward" in push.stderr)
-        return False, rejected
+        return ("rejected" if reason == "remote_ahead" else "failed"), reason, said
     # The remote can't do atomic pushes: push the branch first, the tags only once it landed.
-    if subprocess.run(["git", "push"]).returncode != 0:
-        return False, False
-    return subprocess.run(["git", "push", "--follow-tags"]).returncode == 0, False
+    push, reason, said = _run_push(out, [*base, target.remote, refspecs[0]])
+    if push.returncode != 0:
+        return ("rejected" if reason == "remote_ahead" else "failed"), reason, said
+    if len(refspecs) > 1:
+        push, reason, said = _run_push(out, ["git", "push", target.remote, *refspecs[1:]])
+        if push.returncode != 0:
+            return "tags_failed", reason, said
+    return "ok", None, None
 
 
 def _settings(args):
@@ -1058,6 +1385,8 @@ def cmd_check(args, opts, out):
             entry["error"] = "file not found"
         else:
             entry["matches"], entry["found"] = f.find_version(version, _base_context())
+            if not entry["found"] and hasattr(f, "found_instead"):
+                entry["has"] = f.found_instead(_base_context())
         entry["ignored"] = not entry["found"] and ignore_missing and "error" not in entry
         files.append(entry)
 
@@ -1096,7 +1425,10 @@ def cmd_check(args, opts, out):
             out.data(f"skipped  {entry['path']}  (no {settings.known_args.current_version}; "
                      "ignore_missing_version)")
         else:
-            out.data(f"MISSING  {entry['path']}  ({entry.get('error', 'no ' + str(settings.known_args.current_version))})")
+            note = entry.get("error") or (f"has {entry['has']}, not {settings.known_args.current_version}"
+                                          if entry.get("has") else
+                                          f"no {settings.known_args.current_version}")
+            out.data(f"MISSING  {entry['path']}  ({note})")
     if shallow and settings.defaults.get("tag"):
         out.say("warning: this is a shallow clone, so the tag checks see only the history and "
                 "tags it fetched. Fetch all of it: fetch-depth: 0 in actions/checkout, "

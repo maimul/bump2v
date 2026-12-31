@@ -119,7 +119,7 @@ If your config defines a part named `release`, `bump2v release` on its own still
 | `fix: ...`, `chore: ...`, anything else | patch |
 | `feat!: ...`, or a `BREAKING CHANGE:` footer | major |
 
-Scopes count (`feat(auth):` is `feat`), and the highest level across all the commits wins. For a merge commit (`Merge pull request #12 from …`), the PR title on the first line of its body is what counts, so `feat: …` PR titles work even when the commits inside aren't conventional. With no earlier release it bumps patch. With nothing new since the last release it stops with exit code 7. In CI, check out the full history (`fetch-depth: 0` in GitHub Actions); a shallow clone that hides the last release fails with exit code 1 instead of guessing.
+Scopes count (`feat(auth):` is `feat`), and the highest level across all the commits wins. For a merge commit (`Merge pull request #12 from …`), the PR title on the first line of its body is what counts, so `feat: …` PR titles work even when the commits inside aren't conventional. With no earlier release it bumps patch. With nothing new since the last release it stops with exit code 7. In a shallow clone that hides the last release, bump2v first fetches the rest of the history (`fetch-depth: 0` in GitHub Actions saves that step); if it can't, it stops with exit code 1 instead of guessing.
 
 ---
 
@@ -258,7 +258,7 @@ What the action does for you:
 - **Bumps from the branch tip.** CI checks out the commit that triggered the run; if another run pushed since, the action fast-forwards first instead of bumping a stale commit.
 - **Retries a lost race.** If another run still pushes first, it drops its own version commit and tag, catches up and bumps again (`retry`, default 3).
 - **Skips a released tip.** If the branch tip is already a version commit, it succeeds with `bumped=false` and the current version, so later steps still have a version to use.
-- **Pushes atomically.** The branch and tag land together or not at all, so no orphan tags.
+- **Pushes atomically.** The branch and tag land together or not at all, so no orphan tags. It names exactly the branch and the new tag, so a lightweight tag, an upstream with another name or `push.default = nothing` can't get in the way, and it tries again when the network or the host fails.
 - **Outputs** `version`, `previous-version`, `tag`, `sha` (the commit to build), `bumped`, `pushed`.
 - **Runs from its own commit.** No `pip install`, nothing downloaded; pin it by SHA and that exact code runs. Needs Python 3.11+ on the runner (GitHub-hosted runners have it).
 - **Makes the GitHub Release** when you ask: `github-release: "true"` creates it for the new tag, with GitHub's generated notes.
@@ -307,7 +307,9 @@ Use `version` in a job that builds or deploys what an earlier run released, and 
 - `bump2v release auto --json` returns the old and new version, files, commit SHA, tag and push result in one object.
 - `--no-push` commits and tags without pushing, for jobs that push later or not at all.
 - Pushes made with `GITHUB_TOKEN` don't start new workflow runs, so the version commit won't trigger the pipeline again. Use a `concurrency` group so two releases never race.
-- bump2v stops before writing anything if the new tag already exists (exit 5), and keeps the commit and tag local if HEAD is detached (exit 6).
+- bump2v stops before writing anything if the new tag already exists (exit 5), or if there is no branch to push to: a detached HEAD, or a branch with no upstream (exit 6).
+- On a CI that checks out a detached commit, bump2v first puts back the branch the CI names: GitLab, Bitbucket, Jenkins, Azure Pipelines, CircleCI, Buildkite, Travis CI and Drone, and elsewhere `BUMP2V_BRANCH`. It refuses pull request runs, which check out a merge commit instead of a branch.
+- When a push fails, the error says why, with the fix: a branch rule (and where to add a bypass), commits that must be signed, a missing permission (`contents: write`), or the network (tried three times first). It also gives the commands that push the version commit and tag later, or undo them. With `--json`, `error.reason` names the cause.
 - The branch and the tag are pushed together (`git push --atomic`): if the push is rejected because another run pushed first, no tag is left behind on the remote to block the next bump.
 
 ---
@@ -384,7 +386,7 @@ Output is plain text (no emoji) when it isn't going to a terminal, or when `NO_C
 | 3 | Working tree has uncommitted changes |
 | 4 | A configured file doesn't contain the current version, there is no current version, or (`check`) a tag on this branch is newer, or a `--compare-to` branch is ahead |
 | 5 | The new tag already exists |
-| 6 | Push failed (or HEAD is detached); the commit and tag are local |
+| 6 | Push failed: the commit and tag are local, and the error says why and gives the commands to push or undo them. Or there is no branch to push to (a detached HEAD, no upstream), and nothing was written |
 | 7 | Nothing to release |
 
 Exit code 1 with the error code `commit_failed` means a git hook (pre-commit, commit-msg) or commit signing refused the version commit. bump2v has put the files and the git index back as they were, so fix what git reported and run it again. If the hook shouldn't run on version commits, set `commit_args = --no-verify`.
@@ -393,7 +395,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 
 ```json
 {
-  "format_version": "1.3",
+  "format_version": "1.4",
   "command": "plan",
   "ok": true,
   "current_version": "1.2.3",
@@ -406,7 +408,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 }
 ```
 
-On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`.
+On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`.
 
 ---
 
