@@ -1420,12 +1420,36 @@ def _push_if_needed(out, push, dry_run, before, after, target=None):
 _PUSH_TRIES = 3
 
 
-def _run_push(out, command):
+_OPEN_ONE_YOURSELF = re.compile(r"^remote:\s*(Create a pull request|To create a merge request|"
+                                r"Create pull request) for ")
+
+
+def _without_open_hints(text):
+    """Git's output without the host's "Create a pull request for ... by visiting <url>"
+    lines, for a push whose pull request bump2v opens itself (they'd say to do it by hand)."""
+    lines = text.splitlines(keepends=True)
+    kept, dropped, url_next = [], False, False
+    for line in lines:
+        if _OPEN_ONE_YOURSELF.match(line):
+            dropped = url_next = True
+            continue
+        if url_next and line.startswith("remote:") and "://" in line:
+            url_next = False
+            continue
+        url_next = False
+        kept.append(line)
+    if dropped:   # the blank "remote:" lines around the hint
+        kept = [line for line in kept if line.strip() != "remote:"]
+    return "".join(kept)
+
+
+def _run_push(out, command, opens_pull_request=False):
     """Run a push, trying again (up to 3 tries) when the network or the host failed."""
     for attempt in range(1, _PUSH_TRIES + 1):
         push = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, encoding="utf-8", errors="replace")
-        sys.stderr.write(push.stdout + push.stderr)
+        shown = push.stdout + push.stderr
+        sys.stderr.write(_without_open_hints(shown) if opens_pull_request else shown)
         if push.returncode == 0:
             return push, None, None
         reason, said = _push_error(push.stderr, push.stdout)
@@ -2480,7 +2504,8 @@ def _propose_release(out, args, auto, base, branch, target, repair=False):
             options = pullrequest.gitlab_push_options(base, title) if host == "gitlab" else []
             push, reason, said = _run_push(out, [
                 "git", "push", f"--force-with-lease=refs/heads/{release_branch}:{expected}",
-                *options, target.remote, f"HEAD:refs/heads/{release_branch}"])
+                *options, target.remote, f"HEAD:refs/heads/{release_branch}"],
+                opens_pull_request=host in ("github", "gitlab"))
             if push.returncode != 0:
                 if "stale info" in push.stderr:
                     reason = "remote_ahead"

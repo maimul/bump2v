@@ -35,7 +35,8 @@ website/                # Docs site pages (guides per stack and CI); the referen
   test.yml              # Tests on every push to main and every PR (Python 3.11–3.15, Linux/macOS/Windows),
                         # coverage floor, package check (twine, no runtime deps, wheel smoke test),
                         # the pre-commit hook, and the image running the GitLab templates
-  lint.yml              # ruff (bump2v, tests) and actionlint (+ shellcheck) on every push and PR
+  lint.yml              # ruff (bump2v, tests), actionlint (+ shellcheck) and no AI co-author lines
+                        # (scripts/check-commit-messages.sh) on every push and PR
   action.yml            # Runs the GitHub Action against a throwaway repo on all three OSes
   pypi-publish.yml      # On a version tag (v1.10.0): tests, PyPI, then the GitHub Release, the v1 tag
                         # and the container image

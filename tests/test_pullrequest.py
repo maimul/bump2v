@@ -79,3 +79,35 @@ def test_an_unknown_github_host_gets_no_token(monkeypatch):
     monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
     with pytest.raises(pullrequest.HostError, match="isn't sent anywhere"):
         pullrequest.github_api("https://git.example.com/o/r.git")
+
+
+class TestPushOutput:
+    """bump2v opens the pull request itself, so the host's "open one by hand" lines go."""
+
+    def test_github_hint_is_dropped(self):
+        from bump2v.__main__ import _without_open_hints
+        said = ("remote: \n"
+                "remote: Create a pull request for 'bump2v/release-main' on GitHub by visiting:        \n"
+                "remote:      https://github.com/o/r/pull/new/bump2v/release-main        \n"
+                "remote: \n"
+                "To https://github.com/o/r\n"
+                " * [new branch]      HEAD -> bump2v/release-main\n")
+        assert _without_open_hints(said) == "To https://github.com/o/r\n * [new branch]      HEAD -> bump2v/release-main\n"
+
+    def test_gitlab_hint_is_dropped_and_the_merge_request_link_kept(self):
+        from bump2v.__main__ import _without_open_hints
+        said = ("remote: \n"
+                "remote: To create a merge request for bump2v/release-main, visit:\n"
+                "remote:   https://gitlab.com/o/r/-/merge_requests/new?merge_request%5Bsource_branch%5D=x\n"
+                "remote: \n"
+                "remote: View merge request for bump2v/release-main:\n"
+                "remote:   https://gitlab.com/o/r/-/merge_requests/12\n"
+                "To https://gitlab.com/o/r.git\n")
+        assert _without_open_hints(said) == ("remote: View merge request for bump2v/release-main:\n"
+                                             "remote:   https://gitlab.com/o/r/-/merge_requests/12\n"
+                                             "To https://gitlab.com/o/r.git\n")
+
+    def test_other_output_is_left_alone(self):
+        from bump2v.__main__ import _without_open_hints
+        said = "remote: \nremote: Resolving deltas: 100% (2/2)\nremote: \nTo /srv/r.git\n"
+        assert _without_open_hints(said) == said
