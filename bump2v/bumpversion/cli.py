@@ -115,7 +115,7 @@ def _handle_tag_only(known_args):
         if vcs_cls.is_usable():
             vcs_cls.tag(sign_tags, tag_name, tag_message)
             logger.info("Tagged HEAD as '%s'", tag_name)
-            print("Tagged HEAD as '{}'".format(tag_name))
+            print("Tagged HEAD as '{}'".format(tag_name), file=sys.stderr)  # a message, not data
             return
 
     logger.error("No usable VCS found for tagging")

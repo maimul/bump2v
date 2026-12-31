@@ -955,7 +955,7 @@ def _config_line(work, line):
 
 def _hook(remote, script):
     hook = remote / "hooks" / "pre-receive"
-    hook.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    hook.write_text("#!/bin/sh\n" + script, encoding="utf-8", newline="\n")
     hook.chmod(0o755)
 
 
@@ -977,14 +977,20 @@ class TestPushTarget:
         assert _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
         assert _git(remote, "tag", "--list") == "v1.0.1"
 
-    def test_pushes_to_an_upstream_with_another_name(self, repo, monkeypatch, capsys):
+    def test_an_upstream_with_another_name_stops_before_anything_is_written(self, repo, monkeypatch, capsys):
+        # git checkout -b feature origin/main tracks main; pushing there would publish the feature.
         work, remote = repo
-        _git(work, "branch", "-m", "main", "release")
+        _git(work, "branch", "-m", "main", "feature")
         _git(work, "branch", "--set-upstream-to", "origin/main")
+        remote_head = _git(remote, "rev-parse", "main")
+        code, result = _json(monkeypatch, capsys, "patch")
+        assert code == 6 and result["error"]["code"] == "upstream_mismatch"
+        assert _git(remote, "rev-parse", "main") == remote_head
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        _git(work, "config", "push.default", "upstream")   # on purpose
         code, _ = _json(monkeypatch, capsys, "patch")
-        assert code == 0
-        assert _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
-        assert _git(remote, "branch", "--list", "release") == ""
+        assert code == 0 and _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
+        assert _git(remote, "branch", "--list", "feature") == ""
 
     def test_only_the_new_tag_is_pushed(self, repo, monkeypatch, capsys):
         work, remote = repo
@@ -1003,6 +1009,13 @@ class TestPushTarget:
         assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
         code, _ = _json(monkeypatch, capsys, "patch", "--no-push")
         assert code == 0
+
+    def test_push_default_matching_without_an_upstream_still_pushes(self, repo, monkeypatch, capsys):
+        work, remote = repo
+        _git(work, "branch", "--unset-upstream")
+        _git(work, "config", "push.default", "matching")
+        code, _ = _json(monkeypatch, capsys, "patch")
+        assert code == 0 and _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
 
     def test_auto_setup_remote_pushes_and_sets_the_upstream(self, repo, monkeypatch, capsys):
         work, remote = repo
@@ -1036,6 +1049,30 @@ class TestCiCheckout:
         code, result = _json(monkeypatch, capsys, "release", "auto", "--sync")
         assert code == 6 and result["error"]["code"] == "detached_head"
         assert "pull request" in result["error"]["message"]
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+
+    @pytest.mark.parametrize("args", [("patch", "--dry-run"), ("plan", "patch"), ("patch", "--no-push"),
+                                      ("patch", "--no-commit", "--no-tag")])
+    def test_a_pull_request_run_that_wont_push_works_as_before(self, ci_repo, monkeypatch, capsys, args):
+        work, _ = ci_repo
+        _git(work, "checkout", "-q", "--detach")
+        for name, value in (("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_HEAD_REF", "feature")):
+            monkeypatch.setenv(name, value)
+        code, _ = _json(monkeypatch, capsys, *args)
+        assert code == 0
+
+    def test_a_commit_that_isnt_on_the_named_branch_isnt_released_as_it(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _commit(work, "side.txt", "fix: a commit only this clone has")
+        _git(work, "checkout", "-q", "--detach")
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        monkeypatch.setenv("CI", "true")
+        monkeypatch.setenv("CI_COMMIT_BRANCH", "main")
+        remote_head = _git(remote, "rev-parse", "main")
+        code, out, err = _cli(monkeypatch, capsys, "patch", "--json")
+        assert code == 6 and json.loads(out)["error"]["code"] == "detached_head"
+        assert "isn't on origin/main" in err
+        assert _git(remote, "rev-parse", "main") == remote_head
         assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
 
     @pytest.mark.parametrize("env, branch", [
@@ -1151,3 +1188,26 @@ class TestClearerStops:
         assert code == 4 and "(it has 1.0.9 there)" in result["error"]["message"]
         code, out, _ = _cli(monkeypatch, capsys, "check")
         assert code == 4 and "has 1.0.9, not 1.0.0" in out
+
+
+class TestTagOnly:
+    def _released_without_tag(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _config_line(work, "message = Version Updated: {current_version} → {new_version} [skip ci]")
+        _git(work, "push", "-q")
+        code, _ = _json(monkeypatch, capsys, "patch", "--no-tag")
+        assert code == 0 and _git(remote, "tag", "--list") == ""
+        return work, remote
+
+    def test_tags_a_skip_ci_version_commit_whose_tag_is_missing(self, ci_repo, monkeypatch, capsys):
+        work, remote = self._released_without_tag(ci_repo, monkeypatch, capsys)
+        code, result = _json(monkeypatch, capsys, "--tag-only")
+        assert code == 0 and result["tag"]["created"] == ["v1.0.1"] and result["push"]["pushed"]
+        assert _git(remote, "rev-parse", "v1.0.1^{commit}") == _git(work, "rev-parse", "HEAD")
+
+    def test_stops_when_the_tag_exists(self, ci_repo, monkeypatch, capsys):
+        work, remote = self._released_without_tag(ci_repo, monkeypatch, capsys)
+        _git(work, "tag", "v1.0.1")
+        code, result = _json(monkeypatch, capsys, "--tag-only")
+        assert code == 5 and result["error"]["code"] == "tag_exists"
+        assert "git push origin refs/tags/v1.0.1" in result["error"]["hint"]

@@ -733,6 +733,24 @@ def _warn_multiple_matches(plan, out):
 
 # --- commands ----------------------------------------------------------------
 
+def _guard_tag_only(args):
+    """--tag-only tags HEAD as current_version: refuse when that tag exists, and allow a
+    [skip ci] version commit at HEAD (the guard below) when it is the one without its tag."""
+    config = _light_config(args)
+    template = config.get("tag_name", "v{new_version}")
+    current = config.get("current_version")
+    name = (template.replace("{new_version}", str(current))
+            if current and _PLACEHOLDER.findall(template) == ["{new_version}"] else None)
+    if name and _git("rev-parse", "-q", "--verify", f"refs/tags/{name}").returncode == 0:
+        raise Failure(
+            EXIT_TAG_EXISTS, "tag_exists", f"Tag {name} already exists.",
+            hint=f"If it isn't on the remote yet, push it: git push {_default_remote() or 'origin'} "
+                 f"refs/tags/{name}",
+        )
+    if not name:
+        _guard_version_commit()
+
+
 def _guard_version_commit():
     latest = _git("log", "-1", "--pretty=%B").stdout.strip()
     if (
@@ -776,11 +794,11 @@ def cmd_plan(args, opts, out):
 
 
 def cmd_bump(args, opts, out):
-    if opts["push"] is not False or opts["sync"] or opts["retry"]:
-        _attach_ci_branch(out)
     if "--tag-only" in args:
-        _guard_version_commit()
         push = opts["push"] is not False
+        _guard_tag_only(args)
+        if push and Git.is_usable():
+            _attach_ci_branch(out)
         target = _require_push_target(push) if Git.is_usable() else None
         before = _git_state()
         _core_call(core.main, args)
@@ -792,9 +810,11 @@ def cmd_bump(args, opts, out):
     sync = opts["sync"] or opts["retry"] > 0
     try:
         _guard_version_commit()
+        if sync:
+            _attach_ci_branch(out)  # --sync needs the branch, whatever else this run does
         for attempt in range(1, attempts + 1):
             try:
-                return _bump_once(args, opts, out, sync, attempt)
+                return _bump_once(args, opts, out, sync, attempt, attempt == attempts)
             except _Retry as retry:
                 if attempt == attempts:
                     raise retry.failure
@@ -819,7 +839,7 @@ class _Retry(Exception):
         self.failure = failure
 
 
-def _bump_once(args, opts, out, sync, attempt):
+def _bump_once(args, opts, out, sync, attempt, last=True):
     if sync:
         _sync(out, args)
     args, auto = _resolve_auto(args, out)
@@ -828,6 +848,8 @@ def _bump_once(args, opts, out, sync, attempt):
     push = _push_enabled(plan, opts)
     target = None
     if push and plan.vcs is Git and not plan.args.dry_run and (plan.args.commit or plan.args.tag):
+        if not sync:
+            _attach_ci_branch(out)
         target = _require_push_target(push)
 
     out.say(f"Bumping to version: {plan.args.new_version}",
@@ -845,7 +867,7 @@ def _bump_once(args, opts, out, sync, attempt):
     try:
         pushed = _push_if_needed(out, push, plan.args.dry_run, before, after, target)
     except Failure as failure:
-        if sync and (failure.code == "push_rejected" or failure.reason == "unreachable"):
+        if sync and not last and (failure.code == "push_rejected" or failure.reason == "unreachable"):
             _undo_local_release(before, after)
             raise _Retry(failure) from failure
         raise
@@ -879,7 +901,8 @@ class _Target:
 
 
 def _push_target(branch):
-    """Where `git push` would send `branch`, or None when it has nowhere to go.
+    """Where `git push` would send `branch`: a _Target, None when it has nowhere to go, or
+    "remote/branch" when it tracks a branch of another name that git wouldn't push to.
 
     The push names its refs (HEAD:refs/heads/<branch> and the new tag), so it doesn't
     depend on push.default or --follow-tags, which skips lightweight tags (tag_message
@@ -891,17 +914,25 @@ def _push_target(branch):
                    or _git("config", "remote.pushDefault").stdout.strip())
     push_default = _git("config", "push.default").stdout.strip()
     if remote and remote != "." and merge.startswith("refs/heads/"):
+        upstream = merge.removeprefix("refs/heads/")
         if push_remote and push_remote != remote:
             return _Target(push_remote, branch)  # a fork setup: same-named branch there
-        if push_default == "current":
+        if push_default in ("current", "matching"):
             return _Target(remote, branch)
-        return _Target(remote, merge.removeprefix("refs/heads/"))
+        if upstream == branch or push_default in ("upstream", "tracking"):
+            return _Target(remote, upstream)
+        # git's default (simple) won't push a branch to one of another name: `git checkout
+        # -b feature origin/main` tracks main, and pushing there would publish the feature.
+        return f"{remote}/{upstream}"
     remotes = _git("remote").stdout.split()
     fallback = push_remote or ("origin" if "origin" in remotes
                                else remotes[0] if len(remotes) == 1 else None)
     auto_setup = _git("config", "--bool", "push.autoSetupRemote").stdout.strip() == "true"
     if fallback and (auto_setup or push_default == "current"):
         return _Target(fallback, branch, set_upstream=auto_setup)
+    if fallback and push_default == "matching" and _git(
+            "rev-parse", "-q", "--verify", f"refs/remotes/{fallback}/{branch}").returncode == 0:
+        return _Target(fallback, branch)
     return None
 
 
@@ -978,11 +1009,21 @@ def _attach_ci_branch(out):
             "commit, so bump2v won't move it. Nothing was changed.",
             hint=f"Check out {branch} before bumping (git checkout {branch}).",
         )
-    if _git("checkout", "-q", "-B", branch).returncode != 0:
-        return
     remotes = _git("remote").stdout.split()
     remote = "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
-    if remote and not _git("config", f"branch.{branch}.merge").stdout.strip():
+    if not remote:
+        return
+    # The variable names the branch of the run, not of the commit checked out (a job can
+    # check out any commit), so the commit must be on that branch.
+    fetched = _git("fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+    if fetched.returncode != 0 or _git("merge-base", "--is-ancestor", "HEAD",
+                                       f"refs/remotes/{remote}/{branch}").returncode != 0:
+        out.say(f"HEAD ({head[:7]}) isn't on {remote}/{branch}, the branch {source} names, so "
+                "bump2v won't release it as that branch.")
+        return
+    if _git("checkout", "-q", "-B", branch).returncode != 0:
+        return
+    if not _git("config", f"branch.{branch}.merge").stdout.strip():
         _git("config", f"branch.{branch}.remote", remote)
         _git("config", f"branch.{branch}.merge", f"refs/heads/{branch}")
     out.say(f"HEAD was detached at {head[:7]}; releasing {branch} (from {source}).")
@@ -1003,6 +1044,16 @@ def _require_push_target(push):
                  "events, not pull_request. Or pass --no-push.",
         )
     target = _push_target(branch)
+    if isinstance(target, str):
+        upstream = target.partition("/")[2]
+        raise Failure(
+            EXIT_PUSH_FAILED, "upstream_mismatch",
+            f"{branch} tracks {target}, a branch with another name, and git pushes a branch "
+            "only to one of the same name. Nothing was changed.",
+            hint=f"Release from {upstream} itself (git checkout {upstream}), or give {branch} its "
+                 f"own remote branch (git push -u {target.partition('/')[0]} {branch}). To release "
+                 f"{branch} onto {upstream} on purpose, set push.default = upstream.",
+        )
     if target is None:
         if not _git("remote").stdout.split():
             raise Failure(EXIT_PUSH_FAILED, "no_remote",
