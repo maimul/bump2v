@@ -231,6 +231,7 @@ class TestPush:
 # --- subcommands, --json and exit codes ---
 
 import json
+import re
 
 
 def _cli(monkeypatch, capsys, *args):
@@ -1628,3 +1629,172 @@ class TestVersionCommitSubjects:
         regex = bump2v_main._release_subject([], "1.0.0", "1.1.0")
         assert regex.match("Bump version: 1.0.0 → 1.1.0")
         assert not regex.match("Bump version: 1.0.0 → 1.2.0")
+
+
+
+# --- repair (repair = True, --repair) ---
+
+def _set_version(work, version, message):
+    cfg = work / ".bumpversion.cfg"
+    text = re.sub(r"current_version = \S+", f"current_version = {version}", cfg.read_text(encoding="utf-8"))
+    cfg.write_text(text, encoding="utf-8")
+    (work / "VERSION").write_text(version + "\n", encoding="utf-8")
+    _git(work, "commit", "-q", "-am", message)
+
+
+@pytest.fixture
+def behind(ci_repo):
+    """v1.2.0 is on main, but a merge took the config back to 1.0.0."""
+    work, remote = ci_repo
+    _set_version(work, "1.2.0", "Bump version: 1.0.0 → 1.2.0")
+    _git(work, "tag", "v1.2.0")
+    _set_version(work, "1.0.0", "chore: take the old config back")
+    _commit(work, "after.txt", "fix: after")
+    _git(work, "push", "-q", "origin", "main", "--tags")
+    return work, remote
+
+
+@pytest.fixture
+def orphan(ci_repo):
+    """v1.0.1 is on a commit on no branch, as a release whose push failed leaves it."""
+    work, remote = ci_repo
+    sha = _git(work, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Bump version: 1.0.0 → 1.0.1")
+    _git(work, "tag", "v1.0.1", sha)
+    _git(work, "push", "-q", "origin", "v1.0.1")
+    return work, remote
+
+
+@pytest.fixture
+def untagged(ci_repo):
+    """The version commit for 1.0.1 landed, its tag didn't."""
+    work, remote = ci_repo
+    _set_version(work, "1.0.1", "Bump version: 1.0.0 → 1.0.1")
+    _git(work, "push", "-q")
+    return work, remote
+
+
+class TestRepairOff:
+    """Without repair, each case keeps its 1.13 result, with a warning or hint naming the fix."""
+
+    def test_behind_a_release_on_the_branch(self, behind, monkeypatch, capsys):
+        work, remote = behind
+        code, out, err = _cli(monkeypatch, capsys, "release", "patch", "--sync", "--json")
+        assert code == 0 and json.loads(out)["new_version"] == "1.0.1" and "repaired" not in json.loads(out)
+        assert "bump2v release --new-version 1.2.1 (or repair = True)" in err
+
+    def test_next_tag_taken_off_the_branch(self, orphan, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--sync")
+        assert code == 5 and result["error"]["code"] == "tag_exists"
+        assert "repair = True" in result["error"]["hint"]
+
+    def test_version_commit_without_its_tag(self, untagged, monkeypatch, capsys):
+        work, remote = untagged
+        code, out, err = _cli(monkeypatch, capsys, "release", "auto", "--sync", "--json")
+        assert code == 7 and "repair = True does this for you" in err
+        assert _git(remote, "tag", "--list") == ""
+
+    def test_push_later_names_the_branch_and_tag(self, ci_repo, monkeypatch, capsys):
+        code, _, err = _cli(monkeypatch, capsys, "patch", "--no-push")
+        assert code == 0 and "git push --atomic origin HEAD:refs/heads/main refs/tags/v1.0.1" in err
+
+
+class TestRepairOn:
+    def test_realigns_to_the_release_on_the_branch(self, behind, monkeypatch, capsys):
+        work, remote = behind
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--sync", "--repair")
+        assert code == 0 and result["new_version"] == "1.2.1"
+        assert result["repaired"] == [{"action": "realigned", "tag": "v1.2.0", "from": "1.0.0", "to": "1.2.1"}]
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.2.1\n"
+        assert "v1.2.1" in _git(remote, "tag", "--list").split()
+
+    def test_a_higher_tag_that_isnt_this_configs_release_is_left(self, ci_repo, monkeypatch, capsys):
+        # A tag made by hand on a commit whose config doesn't say that version.
+        work, remote = ci_repo
+        _git(work, "tag", "v9.0.0", "HEAD~1")
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--repair")
+        assert code == 0 and result["new_version"] == "1.0.1" and "repaired" not in result
+
+    def test_steps_past_a_tag_off_the_branch(self, orphan, monkeypatch, capsys):
+        work, remote = orphan
+        orphan_sha = _git(remote, "rev-parse", "v1.0.1")
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--sync", "--repair")
+        assert code == 0 and result["new_version"] == "1.0.2"
+        assert result["repaired"] == [{"action": "skipped", "tag": "v1.0.1", "to": "1.0.2"}]
+        assert _git(remote, "rev-parse", "v1.0.1") == orphan_sha     # left as it was
+
+    def test_never_steps_past_a_major(self, orphan, monkeypatch, capsys):
+        work, _ = orphan
+        sha = _git(work, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Bump version: 1.0.0 → 2.0.0")
+        _git(work, "tag", "v2.0.0", sha)
+        code, result = _json(monkeypatch, capsys, "release", "major", "--repair")
+        assert code == 5 and result["error"]["code"] == "tag_exists"
+
+    def test_an_explicit_new_version_is_kept(self, behind, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--new-version", "1.0.5", "--repair")
+        assert code == 0 and result["new_version"] == "1.0.5" and "repaired" not in result
+
+    def test_finishes_a_release_whose_tag_never_landed(self, untagged, tmp_path, monkeypatch, capsys):
+        work, remote = untagged
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--sync", "--repair", "--github-output")
+        head = _git(work, "rev-parse", "HEAD")
+        assert code == 0 and result["repaired"] == [{"action": "tagged", "tag": "v1.0.1", "to": "1.0.1"}]
+        assert _git(remote, "rev-parse", "v1.0.1^{commit}") == head
+        outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+        assert outputs == {"version": "1.0.1", "previous_version": "1.0.0", "tag": "v1.0.1",
+                           "sha": head, "bumped": "true", "pushed": "true"}
+        code, _ = _json(monkeypatch, capsys, "release", "auto", "--sync", "--repair")
+        assert code == 7      # finished: nothing more to do
+
+    def test_a_tag_this_clone_made_is_pushed(self, ci_repo, monkeypatch, capsys):
+        # The non-atomic fallback: the branch landed, the tag (made here) didn't.
+        work, remote = ci_repo
+        _set_version(work, "1.0.1", "Bump version: 1.0.0 → 1.0.1")
+        _git(work, "tag", "-a", "v1.0.1", "-m", "Bump version: 1.0.0 → 1.0.1")
+        _git(work, "push", "-q", "origin", "main")
+        tag_object = _git(work, "rev-parse", "v1.0.1")
+        code, _ = _json(monkeypatch, capsys, "release", "patch", "--sync", "--repair")
+        assert code == 0 and _git(remote, "rev-parse", "v1.0.1") == tag_object
+
+    def test_dry_run_and_no_push_finish_nothing(self, untagged, monkeypatch, capsys):
+        work, remote = untagged
+        for flag in ("--dry-run", "--no-push"):
+            code, _ = _json(monkeypatch, capsys, "release", "auto", "--sync", "--repair", flag)
+            assert code == 7
+        assert _git(remote, "tag", "--list") == "" and _git(work, "tag", "--list") == ""
+
+    def test_plan_previews_the_repair(self, behind, monkeypatch, capsys):
+        work, remote = behind
+        refs = _git(remote, "for-each-ref")
+        code, result = _json(monkeypatch, capsys, "plan", "patch", "--repair")
+        assert code == 0 and result["new_version"] == "1.2.1" and result["repaired"][0]["action"] == "realigned"
+        assert _git(remote, "for-each-ref") == refs
+
+    def test_pull_request_mode_repairs_too(self, behind, github, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--pr", "--repair")
+        assert code == 0 and result["new_version"] == "1.2.1" and result["repaired"][0]["action"] == "realigned"
+        assert github.pulls[0]["title"] == "Bump version: 1.0.0 → 1.2.1"
+
+    @pytest.mark.parametrize("where", ["cfg", "toml", "pyproject", "subfolder"])
+    def test_the_config_turns_it_on_wherever_it_is(self, orphan, monkeypatch, capsys, where):
+        # The orphan case, which reads no history: a realign needs the tag's commit to
+        # have this config file, and a config moved to TOML after it hasn't.
+        work, _ = orphan
+        if where in ("cfg", "subfolder"):
+            _config_line(work, "repair = True")
+            if where == "subfolder":
+                (work / "sub").mkdir()
+                monkeypatch.chdir(work / "sub")
+        else:
+            (work / ".bumpversion.cfg").unlink()
+            name = ".bumpversion.toml" if where == "toml" else "pyproject.toml"
+            (work / name).write_text(
+                '[tool.bumpversion]\ncurrent_version = "1.0.0"\ncommit = true\ntag = true\n'
+                'repair = true\npull_request = false\n\n[[tool.bumpversion.files]]\nfilename = "VERSION"\n',
+                encoding="utf-8")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-q", "-m", "chore: toml config")
+        code, out, err = _cli(monkeypatch, capsys, "plan", "patch", "--json")
+        assert code == 0 and json.loads(out)["new_version"] == "1.0.2"
+        assert "Ignoring unsupported option" not in err

@@ -198,6 +198,8 @@ def render_config(version, sources, changelog=None):
         "tag = True",
         "tag_name = v{new_version}",
         "message = Version Updated: {current_version} → {new_version}",
+        # New configs only: a config written before 1.14 keeps the 1.13 behaviour.
+        "repair = True",
         "",
     ]
     for source in sources:

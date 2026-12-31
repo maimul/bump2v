@@ -160,6 +160,21 @@ request (a merge request on GitLab), and the run after it is merged tags it. See
 changes nothing on the remote) and warns when this identity may not push, the branch has no
 upstream, or the remote branch has commits this checkout doesn't. The host's branch rules are checked only at a real push, so the test push can't see them.
 
+## When a release went wrong
+
+Set `repair = True` in the config (`bump2v init` does for new projects), and bump2v fixes three
+cases instead of stopping or releasing the wrong number:
+
+- **The version commit landed, its tag didn't.** bump2v tags that commit, pushes the tag and
+  reports the release, so the build after it runs.
+- **A merge took an older config back** while a newer release is tagged on the branch. bump2v
+  bumps from that release, so the version doesn't go backwards.
+- **The next tag is taken** by a commit on no branch, as a release whose push failed leaves one.
+  bump2v releases the next free version and leaves the tag alone.
+
+Without it, the first case exits 7 and the third exits 5, each with the command that fixes it,
+and the second warns. `bump2v plan` shows what repair would do. It never deletes or moves a tag.
+
 ## Check before you release
 
 ```sh

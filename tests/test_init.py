@@ -122,3 +122,10 @@ def test_init_adds_a_keep_a_changelog_file(tmp_path, monkeypatch):
     assert "[bumpversion:file:CHANGELOG.md]\nchangelog = keepachangelog\n" in config
     (tmp_path / "CHANGELOG.md").write_text("# Changes\n\n1.0.0: first\n", encoding="utf-8")
     assert setup.detect_changelog(str(tmp_path)) is None
+
+
+def test_a_new_config_has_repair_on(tmp_path):
+    # Existing configs are never rewritten, so only new projects get it.
+    (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    config = setup.render_config("1.0.0", setup.detect(str(tmp_path)))
+    assert "\nrepair = True\n" in config

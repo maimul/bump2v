@@ -310,13 +310,14 @@ _OWN_FLAGS = {
     "--sync": ("sync", True),
     "--github-output": ("github_output", True),
     "--pr": ("pr", True),
+    "--repair": ("repair", True),
 }
 
 
 def _own_flags(argv):
     """Take bump2v's own flags out of argv; the rest goes to the bumpversion core."""
     opts = {"json": False, "push": None, "sync": False, "github_output": False, "retry": 0,
-            "compare_to": [], "pr": False}
+            "compare_to": [], "pr": False, "repair": False}
     rest = []
     argv = list(argv)
     while argv:
@@ -529,13 +530,19 @@ def _sync(out, args, allow_released=False):
                           hint="Rebase onto the remote first: git pull --rebase.")
         # else: local commits the remote doesn't have yet; they go out with this release.
 
+    if not allow_released:
+        _check_released_tip(out, args, branch, remote)
+
+
+def _check_released_tip(out, args, branch, remote):
+    """Stop (exit 7) when the branch tip is already a version commit."""
     subject = _git("log", "-1", "--format=%s").stdout.strip()
-    if not allow_released and _version_commit_regex(args).match(subject):
+    if _version_commit_regex(args).match(subject):
         missing = _missing_release_tag(args, remote)
         if missing:
             name, version, local = missing
             fix = (f"push it: git push {remote} refs/tags/{name}" if local
-                   else "tag it: bump2v --tag-only")
+                   else "tag it: bump2v --tag-only") + " (repair = True does this for you)"
             out.say(f"warning: {branch} is at the version commit for {version}, but its tag "
                     f"{name} isn't on {remote}. A push that landed the commit but not the tag "
                     f"leaves this; {fix}")
@@ -598,7 +605,17 @@ def _push_enabled(plan, opts):
 def _check_tag_is_free(plan):
     if plan.vcs is Git and plan.args.tag:
         name = plan.tag_name()
-        if _git("rev-parse", "-q", "--verify", "refs/tags/" + name).returncode == 0:
+        taken = _tag_commit(name)
+        if taken:
+            if _git("merge-base", "--is-ancestor", taken, "HEAD").returncode != 0:
+                raise Failure(
+                    EXIT_TAG_EXISTS, "tag_exists",
+                    f"Tag {name} already exists, on a commit that isn't on this branch "
+                    f"({taken[:7]}): a release whose push failed can leave one. Nothing was changed.",
+                    hint="repair = True in the config (or --repair) releases the next free "
+                         "version instead and leaves the tag alone. Don't delete a tag that "
+                         "may have published.",
+                )
             raise Failure(
                 EXIT_TAG_EXISTS, "tag_exists", f"Tag {name} already exists.",
                 hint="current_version in the config may be behind the latest release: "
@@ -783,6 +800,143 @@ def _guard_version_commit():
         )
 
 
+# --- repair (repair = True, --repair) -----------------------------------------
+#
+# Off by default: each repair releases a version, or pushes a tag, that the same run
+# without it wouldn't. Off, these cases keep their 1.13 results, with a warning or a
+# hint that names the fix.
+
+_SKIP_TRIES = 10
+
+
+def _repair_on(args, opts):
+    return bool(opts.get("repair")) or _config_bool(_light_config(args), "repair")
+
+
+def _flags(args):
+    positions = set(_positional_indexes(args))
+    return [a for i, a in enumerate(args) if i not in positions]
+
+
+def _tag_commit(name):
+    shown = _git("rev-parse", "-q", "--verify", f"refs/tags/{name}^{{commit}}")
+    return shown.stdout.strip() if shown.returncode == 0 else None
+
+
+def _repair_target(args, out, repair):
+    """The version this release should get when the next one would be wrong:
+
+    - current_version is behind a release tagged on this branch (a merge took an old
+      config back), so the release would sort below it: bump from that release instead.
+      Only a tag whose commit has that version in this config counts.
+    - the next version's tag is taken by a commit that isn't on this branch (a release
+      whose push failed, another branch): step past it with the same part, never past
+      a major, and never deleting or moving the tag, which may have published.
+
+    Returns (args, repaired): args gains --new-version when repair changes the version.
+    With repair off it only warns, and args stay as they are.
+    """
+    part = _first_positional(args)
+    if part is None or "--new-version" in args or any(a.startswith("--new-version=") for a in args) \
+            or not Git.is_usable():
+        return args, []
+    # The release reads the config again, so its warnings (unsupported options, ...) are
+    # printed once, there.
+    quiet = core.logger.disabled, core.logger_list.disabled
+    core.logger.disabled = core.logger_list.disabled = True
+    try:
+        settings = _settings(_flags(args))
+    except Failure:
+        return args, []
+    finally:
+        core.logger.disabled, core.logger_list.disabled = quiet
+    version, current = settings.current_version, settings.known_args.current_version
+    order = list(settings.version_config.order())
+    if version is None or part not in order or not settings.defaults.get("tag"):
+        return args, []
+
+    def serialize(v):
+        return settings.version_config.serialize(v, _base_context())
+
+    def bumped(v):
+        try:
+            return v.bump(part, order)
+        except Exception:  # a values part at its last value
+            return None
+
+    repaired, base = [], version
+    ahead, _ = _newer_tags(settings, version)
+    if ahead and _version_or_none(ahead["name"], _config_path(args)) == ahead["version"]:
+        target = bumped(settings.version_config.parse(ahead["version"]))
+        if target is None:
+            return args, []
+        if repair:
+            base = settings.version_config.parse(ahead["version"])
+            repaired.append({"action": "realigned", "tag": ahead["name"], "from": current,
+                             "to": serialize(target)})
+            out.say(f"Repair: {ahead['name']} is on this branch, above current_version {current} "
+                    f"(a merge may have taken an older config back); releasing {serialize(target)} "
+                    "from it.")
+        else:
+            out.say(f"warning: {ahead['name']} is on this branch, above current_version {current}, "
+                    f"so this release sorts below it. To release from {ahead['version']}: "
+                    f"bump2v release --new-version {serialize(target)} (or repair = True).")
+    target = bumped(base)
+    if target is None:
+        return args, []
+    first = serialize(target)
+    name = _render_tag(settings, first, target)
+    head = _git("rev-parse", "HEAD").stdout.strip()
+    taken = _tag_commit(name) if name else None
+    if repair and taken and _git("merge-base", "--is-ancestor", taken, head).returncode != 0 \
+            and part != order[0]:
+        for _ in range(_SKIP_TRIES):
+            target = bumped(target)
+            if target is None:
+                break
+            candidate = _render_tag(settings, serialize(target), target)
+            if not _tag_commit(candidate):
+                repaired.append({"action": "skipped", "tag": name, "to": serialize(target)})
+                out.say(f"Repair: {name} is taken by a commit that isn't on this branch ({taken[:7]}, "
+                        f"a release whose push failed leaves one); releasing {serialize(target)} "
+                        "instead. The tag stays as it is.")
+                break
+    if not repaired:
+        return args, []
+    return [*args, "--new-version", repaired[-1]["to"]], repaired
+
+
+def _finish_release(out, args, opts, part):
+    """repair: the branch tip is the version commit for current_version, but its tag never
+    reached the remote. Tag it (or push the tag this clone has) and report the release."""
+    if opts["push"] is False or "--dry-run" in args or not Git.is_usable():
+        return None
+    found = _merged_release(args)
+    head = _git("rev-parse", "HEAD").stdout.strip()
+    if not found or not found["recognized"] or found["sha"] != head:
+        return None
+    remote = _default_remote()
+    if not remote:
+        return None
+    out.say(f"Repair: {found['version']} is committed, but its tag {found['tag']} never reached "
+            f"{remote}; finishing that release.")
+    released = _tag_merged_release(out, args, found, remote, "its version commit")
+    payload = {
+        "dry_run": False, "current_version": released["previous_version"],
+        "new_version": released["version"], "part": part, "auto": None, "files": [],
+        "config_file": None,
+        "commit": {"enabled": True, "message": None, "sha": released["sha"]},
+        "tag": {"enabled": True, "name": released["tag"], "created": True},
+        "push": {"enabled": True, "pushed": True},
+        "repaired": [{"action": "tagged", "tag": released["tag"], "to": released["version"]}],
+    }
+    if opts["github_output"]:
+        _write_github_output(out, {
+            "version": released["version"], "previous_version": released["previous_version"],
+            "tag": released["tag"], "sha": released["sha"], "bumped": True, "pushed": True})
+    return payload
+
+
 def cmd_plan(args, opts, out):
     pr_mode = _pr_mode(args, opts)
     if pr_mode:
@@ -802,11 +956,14 @@ def cmd_plan(args, opts, out):
             raise
         out.data("pull request: none; nothing new since the merged release")
         return {"dry_run": True, "mode": "pull_request", "pull_request": None, "released": released}
+    args, repaired = _repair_target(args, out, _repair_on(args, opts))
     plan = _core_call(core.compute_plan, [*args, "--no-tag"] if pr_mode else args)
     _check_tag_is_free(plan)
     push = _push_enabled(plan, opts)
     payload = _payload(plan, _first_positional(args), auto, push)
     payload["dry_run"] = True
+    if repaired:
+        payload["repaired"] = repaired
     if pr_mode:
         from bump2v.pullrequest import RELEASE_BRANCH
         branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
@@ -870,13 +1027,15 @@ def cmd_bump(args, opts, out):
 
     attempts = 1 + opts["retry"]
     sync = opts["sync"] or opts["retry"] > 0
+    repair = _repair_on(args, opts)
     try:
-        _guard_version_commit()
+        if not repair:
+            _guard_version_commit()
         if sync:
             _attach_ci_branch(out)  # --sync needs the branch, whatever else this run does
         for attempt in range(1, attempts + 1):
             try:
-                return _bump_once(args, opts, out, sync, attempt, attempt == attempts)
+                return _bump_once(args, opts, out, sync, attempt, attempt == attempts, repair)
             except _Retry as retry:
                 if attempt == attempts:
                     raise retry.failure
@@ -901,10 +1060,22 @@ class _Retry(Exception):
         self.failure = failure
 
 
-def _bump_once(args, opts, out, sync, attempt, last=True):
+def _bump_once(args, opts, out, sync, attempt, last=True, repair=False):
     if sync:
-        _sync(out, args)
+        _sync(out, args, allow_released=repair)
+    if repair:
+        # The checks the plain run makes first, here at the synced tip, after a release
+        # whose tag never landed is finished.
+        finished = _finish_release(out, args, opts, _first_positional(args))
+        if finished:
+            finished["attempts"] = attempt
+            return finished
+        if sync:
+            branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+            _check_released_tip(out, args, branch, _default_remote() or "origin")
+        _guard_version_commit()
     args, auto = _resolve_auto(args, out)
+    args, repaired = _repair_target(args, out, repair)
     plan = _core_call(core.compute_plan, args)
     _check_tag_is_free(plan)
     push = _push_enabled(plan, opts)
@@ -936,6 +1107,8 @@ def _bump_once(args, opts, out, sync, attempt, last=True):
 
     payload = _payload(plan, _first_positional(args), auto, push, before, after, pushed)
     payload["attempts"] = attempt
+    if repaired:
+        payload["repaired"] = repaired
     if opts["github_output"] and not plan.args.dry_run:
         _write_github_output(out, {
             "version": payload["new_version"],
@@ -1131,6 +1304,19 @@ def _require_push_target(push):
     return target
 
 
+def _later_target(target):
+    """Where a push that was left for later goes, for the command bump2v prints: it names
+    the branch and the tags, as the release's own push does (--follow-tags would skip a
+    lightweight tag)."""
+    if target is not None:
+        return target
+    branch = _git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    found = _push_target(branch) if branch else None
+    if isinstance(found, _Target):
+        return found
+    return _Target(_default_remote() or "origin", branch or "<branch>")
+
+
 def _push_if_needed(out, push, dry_run, before, after, target=None):
     # Push only what this run created: a dry run, `commit = False` or `--no-commit`
     # leaves HEAD and the tags unchanged, and pushing then would publish unrelated
@@ -1143,8 +1329,7 @@ def _push_if_needed(out, push, dry_run, before, after, target=None):
         return False
     tags = sorted(after[1] - before[1])
     if not push:
-        out.say("Not pushing (push is off). Push later with: "
-                + (target.command(tags) if target else "git push --atomic --follow-tags"))
+        out.say("Not pushing (push is off). Push later with: " + _later_target(target).command(tags))
         return False
     target = target or _require_push_target(push)
     status, reason, said = _push_branch_and_tags(out, target, tags)
@@ -1843,7 +2028,7 @@ def _warn_untagged(out, found, remote):
             f"{found['sha']} && git push {remote} refs/tags/{found['tag']}")
 
 
-def _tag_merged_release(out, args, found, remote):
+def _tag_merged_release(out, args, found, remote, what="the merged release"):
     name, version, previous, sha = found["tag"], found["version"], found["previous_version"], found["sha"]
     config = _light_config(args)
     existing = _git("rev-parse", "-q", "--verify", f"refs/tags/{name}^{{commit}}")
@@ -1874,7 +2059,7 @@ def _tag_merged_release(out, args, found, remote):
                       hint=f"Fix what git reported (a tag rule, permissions), then run bump2v again, "
                            f"or push it: git push {remote} refs/tags/{name}",
                       retryable=reason == "unreachable", reason=reason)
-    out.say(f"Released {version}: tagged the merged release ({sha[:7]}) as {name} and pushed it.")
+    out.say(f"Released {version}: tagged {what} ({sha[:7]}) as {name} and pushed it.")
     return {"version": version, "previous_version": previous, "tag": name, "sha": sha}
 
 
@@ -1941,7 +2126,7 @@ def _release_branch_push_failure(reason, said, release_branch, remote):
                    retryable=reason == "unreachable", reason=reason)
 
 
-def _propose_release(out, args, auto, base, branch, target):
+def _propose_release(out, args, auto, base, branch, target, repair=False):
     """Commit the bump on bump2v/release-<base>, push it, and open or update the pull
     request. The checkout stays on `branch`, unchanged, whatever happens."""
     from bump2v import pullrequest
@@ -1954,6 +2139,7 @@ def _propose_release(out, args, auto, base, branch, target):
     release_branch = pullrequest.RELEASE_BRANCH.format(base=base)
     config = _light_config(args)
     message = _SKIP_MARKER.sub("", str(config.get("message", _DEFAULT_MESSAGE))).strip()
+    args, repaired = _repair_target(args, out, _repair_on(args, {"repair": repair}))
     plan = _core_call(core.compute_plan, [*args, "--no-tag", "--message", message])
     if plan.vcs is not Git or not plan.args.commit:
         raise Failure(EXIT_USAGE, "usage", "--pr needs git and commit = True: the pull request "
@@ -1997,7 +2183,7 @@ def _propose_release(out, args, auto, base, branch, target):
         _git("checkout", "-q", "-f", branch)
     pull = {"branch": release_branch, "base": base, "version": plan.args.new_version,
             "sha": sha, "pushed": pushed, "url": None, "number": None, "created": False,
-            "host": host}
+            "host": host, "repaired": repaired}
     if host == "github":
         try:
             pull.update(pullrequest.open_github(remote_url, release_branch, base, title,
@@ -2106,9 +2292,12 @@ def _propose_next(args, opts, out, branch, target, attempt, released):
         _report_auto(out, auto)
         args = [auto["level"] if a == "auto" else a for a in args]
     plan, pull = _propose_release(out, args, auto if part == "auto" else None, target.branch,
-                                  branch, target)
+                                  branch, target, _repair_on(args, opts))
+    repaired = pull.pop("repaired")
     payload = _payload(plan, _first_positional(args), auto if part == "auto" else None, True)
     payload.update(mode="pull_request", released=released, pull_request=pull, attempts=attempt)
+    if repaired:
+        payload["repaired"] = repaired
     payload["commit"]["sha"] = pull["sha"]
     payload["tag"]["name"] = _render_tag(plan, plan.args.new_version, None)
     payload["tag"]["enabled"] = True
