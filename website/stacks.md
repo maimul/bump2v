@@ -2,7 +2,10 @@
 
 `bump2v init` writes the config for you when it finds `package.json`, `pyproject.toml`,
 `Cargo.toml`, `Chart.yaml`, `pubspec.yaml`, `app.json`, a `__version__` in a Python file, or a
-`VERSION` file. Below is what it writes, and what to add by hand. After any change to the
+`VERSION` file, in any folder: a repository with a React frontend and a Python backend gets one
+config that keeps both at the product's version (see
+[several parts](https://github.com/maimul/bump2v#a-repository-with-several-parts) in the README).
+Below is what it writes for each stack, and what to add by hand. After any change to the
 config, `bump2v plan patch` shows every file and how many places match, without changing anything.
 
 Each `[bumpversion:file:...]` section names one file. `search` is the text to find, with

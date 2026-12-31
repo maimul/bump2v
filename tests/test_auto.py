@@ -256,7 +256,7 @@ class TestPlan:
         work, _ = repo
         code, result = _json(monkeypatch, capsys, "plan", "minor")
         assert code == 0
-        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.5"
+        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.6"
         assert (result["current_version"], result["new_version"]) == ("1.0.0", "1.1.0")
         assert result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
         assert result["tag"]["name"] == "v1.1.0"

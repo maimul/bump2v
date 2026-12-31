@@ -48,7 +48,11 @@ usage: bump2v <part|auto> [options]          bump, commit, tag and push
                                              --compare-to also fails if a branch that publishes
                                              the same versions is ahead (repeatable)
        bump2v --version                      print bump2v's own version
-       bump2v init [--agents]                write a config for this project; --agents also adds
+       bump2v init [--align] [--main PATH] [--agents]
+                                             write a config for this project, every folder with a
+                                             version in it; --align brings parts at other versions
+                                             to the highest and adds them; --main names the file
+                                             with the product's version; --agents also adds
                                              release instructions to CLAUDE.md or AGENTS.md
 
 <part> is major, minor or patch (or a part from your config). `auto` picks it from
@@ -1882,52 +1886,261 @@ def _has_config():
     return config_file
 
 
+def _init_arguments(args):
+    rest, main = [], None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--main" and i + 1 < len(args):
+            main, i = args[i + 1], i + 2
+            continue
+        if arg.startswith("--main="):
+            main = arg.partition("=")[2]
+        elif arg not in ("--agents", "--align"):
+            rest.append(arg)
+        i += 1
+    if rest:
+        raise Failure(EXIT_USAGE, "usage", "Unknown argument for init: " + " ".join(rest),
+                      hint="Usage: bump2v init [--agents] [--align] [--main PATH]")
+    return "--agents" in args, "--align" in args, main
+
+
+def _describe_parts(parts):
+    """What init found, for people: one entry per part, and one per folder of 3 or more."""
+    by_parent = {}
+    for part in parts:
+        if part.labels and part.path != ".":
+            by_parent.setdefault(part.path.rpartition("/")[0], []).append(part)
+    shown, grouped = [], set()
+    for part in parts:
+        if not part.labels:
+            continue
+        parent = part.path.rpartition("/")[0]
+        siblings = by_parent.get(parent, []) if part.path != "." and parent else []
+        if len(siblings) >= 3:
+            if parent not in grouped:
+                grouped.add(parent)
+                labels = sorted({" / ".join(p.labels) for p in siblings})
+                shown.append(f"{', '.join(labels)} ({parent}/*: {len(siblings)} folders)")
+            continue
+        shown.append(" / ".join(part.labels) + ("" if part.path == "." else f" ({part.path})"))
+    return ", ".join(shown)
+
+
+def _refuse_align(owners):
+    """--align sets one version everywhere; not where another tool owns the versions."""
+    if owners:
+        tools = ", ".join(f"{o['tool']} ({o['file']})" for o in owners)
+        raise Failure(
+            EXIT_USAGE, "align_refused",
+            f"{tools} already sets versions in this repository, so --align changes nothing: two "
+            "tools setting the same versions fight. Nothing was changed.",
+            hint="Let that tool own the versions, or remove its config first.")
+
+
+def _append_files(config_file, sources):
+    """Add file entries to an existing config, in its own format. False when the config
+    can't take them safely (its files are an inline TOML array)."""
+    from bump2v import init as setup
+
+    with open(config_file, encoding="utf-8-sig") as f:
+        original = f.read()
+    if config_file.endswith(".toml"):
+        if re.search(r"^\s*files\s*=", original, re.MULTILINE):
+            return False
+        blocks = ["\n".join(setup.toml_file_entry(s)) for s in sources]
+    else:
+        blocks = ["\n".join(setup.file_section(s)) for s in sources]
+    text = original + ("" if original.endswith("\n") else "\n") + "\n" + "\n\n".join(blocks) + "\n"
+    if config_file.endswith(".toml"):
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return False
+    with open(config_file, "w", encoding="utf-8") as f:
+        f.write(text)
+    return True
+
+
+def _init_align(setup, config_file, missing, parts, out, result):
+    """Bring the version files the config doesn't list to its version, or all of them to
+    the highest version found (a part's, or a release tag's on this branch), and add them."""
+    settings = _settings([])
+    current = settings.known_args.current_version
+    tag = setup.newest_release_tag()
+    candidates = [current] + [s.version for s in missing] + ([tag[1]] if tag else [])
+    target = max((v for v in candidates if setup.version_key(v)), key=setup.version_key, default=current)
+    if target != current:
+        plan = _core_call(core.compute_plan, ["--new-version", target, "--no-commit", "--no-tag",
+                                              "--allow-dirty"])
+        _core_call(core.apply_plan, plan)
+        why = f"{tag[0]} is tagged on this branch" if tag and tag[1] == target else "a part has it"
+        out.say(f"Aligned the files in {config_file} from {current} to {target} ({why}).")
+        result["aligned"] += [{"path": c.path, "from": current, "to": target} for c in plan.changes]
+    added = []
+    for source in missing:
+        before = source.version
+        if before != target:
+            if not setup.version_key(before) or not setup.align_file(source, target):
+                out.say(f"skipped {source.path}: has {before}, which bump2v can't align")
+                continue
+            result["aligned"].append({"path": source.path, "from": before, "to": target})
+            out.say(f"Aligned {source.path} from {before} to {target}.")
+        added.append(source)
+    if added and not _append_files(config_file, added):
+        raise Failure(EXIT_ERROR, "config_not_updated",
+                      f"{config_file} lists its files in an inline array, so bump2v didn't add to it.",
+                      hint="Add the files printed above by hand.")
+    result["added"] = [s.as_dict() for s in added]
+    result["current_version"] = target
+    for source in added:
+        out.data(f"  {source.path:<30} {source.search}  (added)")
+    out.say(f"{config_file} now covers {len(settings.files) + len(added)} files at {target}; "
+            "check it with: bump2v check")
+
+
 def cmd_init(args, opts, out):
     from bump2v import init as setup
 
-    unknown = [a for a in args if a != "--agents"]
-    if unknown:
-        raise Failure(EXIT_USAGE, "usage", "Unknown argument for init: " + " ".join(unknown),
-                      hint="Usage: bump2v init [--agents]")
-
+    agents, align, wanted = _init_arguments(args)
     result = {"config_file": None, "created": False, "current_version": None,
-              "files": [], "skipped": [], "changelog": None, "agents": None}
+              "files": [], "skipped": [], "changelog": None, "agents": None,
+              "parts": [], "main": None, "owners": [], "aligned": [], "added": [], "missing": [],
+              "lockfiles": []}
+    parts, excluded = setup.scan()
+    owners = setup.owners()
+    result["parts"] = [p.as_dict() for p in parts]
+    result["owners"] = owners
+    found = _describe_parts(parts)
+    if found:
+        out.say(f"Found: {found}")
+    for part in parts:
+        if part.note:
+            out.say(f"  {part.path if part.path != '.' else 'the root'}: {part.note}")
+    if owners:
+        tools = ", ".join(f"{o['tool']} ({o['file']})" for o in owners)
+        out.say(f"warning: {tools} also sets versions here; bump2v and it would both change them.")
+    if align:
+        _refuse_align(owners)
+    groups = setup.separately_versioned(parts)
+    result["separately_versioned"] = groups
+    grouped = [path for g in groups for path in g["parts"]]
+    apart = {p.path for p in parts if any(p.path == g or p.path.startswith(g + "/") for g in grouped)}
+    for g in groups:
+        low, high = g["versions"][0], g["versions"][-1]
+        out.say(f"skipped {g['folder']} ({len(g['parts'])} folders): each keeps a version of its own "
+                f"({low} to {high}), so one product version doesn't fit them")
+    separate = [p for p in parts if p.path in apart]
+    parts = [p for p in parts if p.path not in apart]
+
     existing = _has_config()
     if existing:
-        out.say(f"{existing} already exists; leaving it as it is.")
         result["config_file"] = existing
+        try:
+            settings = _settings([])
+        except Failure:
+            out.say(f"{existing} already exists; leaving it as it is.")
+            settings = None
+        listed = {f.path.replace(os.sep, "/").removeprefix("./") for f in settings.files} if settings else set()
+        missing = [s for part in parts for s in part.sources
+                   if s.version and s.path not in listed and s.path != existing] if settings else []
+        current = settings.known_args.current_version if settings else None
+        result["current_version"] = current
+        result["missing"] = [{**s.as_dict(), "section": "\n".join(setup.file_section(s))} for s in missing]
+        tag = setup.newest_release_tag() if settings else None
+        tag_above = bool(tag and setup.version_key(current) and setup.version_key(tag[1]) > setup.version_key(current))
+        if align and (missing or tag_above):
+            _init_align(setup, existing, missing, parts, out, result)
+        elif settings and not missing:
+            out.say(f"{existing} already exists and lists every version file found; leaving it as it is.")
+        elif missing:
+            out.say(f"{existing} already exists; leaving it as it is. Version files it doesn't list:")
+            for s in missing:
+                out.say(f"  {s.path:<30} has {s.version}")
+            out.say(f"Add them, at {current} or the highest version found: bump2v init --align")
+        if tag_above and not align:
+            out.say(f"warning: {tag[0]} is tagged on this branch, above {current}; "
+                    f"bump2v init --align raises every file to {tag[1]}.")
     else:
-        version, used, skipped = setup.choose(setup.detect())
-        result["skipped"] = [
+        try:
+            main, version, used = setup.pick_main(parts, wanted, separate)
+        except ValueError:
+            raise Failure(EXIT_USAGE, "usage", f"--main {wanted}: no version found in that file.",
+                          hint="Pick one of: " + ", ".join(s.path for p in parts + separate
+                                                           for s in p.sources if s.version))
+        root_version = any("/" not in s.path and s.version for p in parts if p.path == "." for s in p.sources)
+        if groups and not wanted and not root_version:
+            folders = ", ".join(f"{g['folder']} ({g['versions'][0]} to {g['versions'][-1]})" for g in groups)
+            raise Failure(
+                EXIT_VERSION_NOT_FOUND, "separately_versioned",
+                f"This repository holds packages that each keep a version of their own ({folders}) "
+                "and has no version at its root, so bump2v can't tell which is the product's "
+                "version. Nothing was written.",
+                hint="Name the file that holds it: bump2v init --main <path> (packages with versions "
+                     "of their own stay out). Per-package versions come with monorepo support.",
+                details=result,
+            )
+        sources = [s for part in parts for s in part.sources]
+        skipped = [s for s in sources if s not in used]
+        result["skipped"] = [{"path": s.path, "version": s.version, "note": "each package keeps a version of its own"}
+                             for p in separate for s in p.sources if s not in used]
+        result["skipped"] += [
             {"path": s.path, "version": s.version, "note": s.note or f"has {s.version}, not {version}"}
             for s in skipped
-        ]
+        ] + [{"path": e["path"], "version": None, "note": e["reason"]} for e in excluded]
         if version is None:
             raise Failure(
                 EXIT_VERSION_NOT_FOUND, "nothing_detected",
-                "Found no version to manage (looked for package.json, pyproject.toml, Cargo.toml, "
-                "Chart.yaml, pubspec.yaml, app.json, __version__ files and VERSION).",
+                "Found no version to manage (looked in every project folder for package.json, "
+                "pyproject.toml, Cargo.toml, Chart.yaml, pubspec.yaml, app.json, __version__ files "
+                "and VERSION).",
                 hint="Write .bumpversion.cfg by hand; see 'Setup by project type' in the README.",
                 details=result,
             )
+        used = [main] + [s for s in used if s is not main]
         changelog = setup.detect_changelog()
         with open(".bumpversion.cfg", "w", encoding="utf-8") as f:
             f.write(setup.render_config(version, used, changelog))
         result.update(config_file=".bumpversion.cfg", created=True, current_version=version,
-                      files=[s.as_dict() for s in used], changelog=changelog)
-        out.data(f"Wrote .bumpversion.cfg for version {version}:")
+                      files=[s.as_dict() for s in used], changelog=changelog, main=main.path)
+        several = any(p.path != "." and p.sources for p in parts)
+        out.data(f"Wrote .bumpversion.cfg for version {version}"
+                 + (f" (main: {main.path}):" if several else ":"))
         for s in used:
             out.data(f"  {s.path:<30} {s.search}")
         if changelog:
             out.data(f"  {changelog:<30} Keep a Changelog: a release heading and compare links")
         for s in result["skipped"]:
-            out.say(f"skipped {s['path']}: {s['note']}")
+            if s["note"] != "each package keeps a version of its own":
+                out.say(f"skipped {s['path']}: {s['note']}")
         if not setup.SEMVER.match(version):
             out.say(f"warning: {version} isn't MAJOR.MINOR.PATCH; set parse and serialize in "
                     ".bumpversion.cfg before bumping (see the bump2version docs).")
+        others = [s for s in skipped if s.version]
+        tag = setup.newest_release_tag()
+        higher = [s for s in others if setup.version_key(s.version) and setup.version_key(version)
+                  and setup.version_key(s.version) > setup.version_key(version)]
+        tag_above = tag and setup.version_key(version) and setup.version_key(tag[1]) > setup.version_key(version)
+        for s in higher:
+            out.say(f"warning: {s.path} has {s.version}, above {version}.")
+        if tag_above:
+            out.say(f"warning: {tag[0]} is tagged on this branch, above {version}.")
+        locks = setup.lockfiles(used + [s for s in others if align])
+        result["lockfiles"] = [path for path, _ in locks]
+        if len(locks) > 3:
+            out.say(f"note: {len(locks)} lockfiles also record the version ({', '.join(p for p, _ in locks[:3])}, ...); "
+                    f"bump2v doesn't edit lockfiles yet ({locks[0][1]}).")
+        for path, hint in locks if len(locks) <= 3 else []:
+            out.say(f"note: {path} also records the version; bump2v doesn't edit lockfiles yet ({hint}).")
+        if align:
+            if others or tag_above:
+                _init_align(setup, ".bumpversion.cfg", others, parts, out, result)
+        elif others or tag_above:
+            out.say("To bring every part to one version (the highest found) and add them: "
+                    "bump2v init --align")
         out.say("Review it, commit it, then preview a release with: bump2v plan patch")
 
-    if "--agents" in args:
+    if agents:
         target = setup.agents_file()
         added = setup.add_releasing_section(target, result["config_file"])
         result["agents"] = {"file": target, "added": added}

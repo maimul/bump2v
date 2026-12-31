@@ -16,7 +16,7 @@ Rules for agents working in a repo that uses bump2v:
 ## Docs
 
 - [Get started](https://maimul.github.io/bump2v/): install, first release, what a release does
-- [Your stack](https://maimul.github.io/bump2v/stacks/): config for Node, Python, Rust, Helm, Expo, .NET, Go and plain files
+- [Your stack](https://maimul.github.io/bump2v/stacks/): config for Node, Python, Rust, Helm, Expo, .NET, Go and plain files; init in a repository with several parts (frontend, backend)
 - [Recipes](https://maimul.github.io/bump2v/recipes/): Keep a Changelog, prereleases, PEP 440, CalVer, dates, print the next version, protected branches, a release that went wrong (repair)
 - [GitHub Actions](https://maimul.github.io/bump2v/ci/github-actions/): the Action, its inputs and outputs, the read-only version and check steps, GitHub Releases, pinning, protected branches, releasing through a pull request
 - [Promote one build](https://maimul.github.io/bump2v/ci/gitops/): one version through dev, staging and production image tags, with Argo CD Image Updater, Kargo or Flux

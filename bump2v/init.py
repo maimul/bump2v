@@ -7,6 +7,7 @@ import glob
 import json
 import os
 import re
+import subprocess
 import tomllib
 from collections import Counter
 
@@ -172,6 +173,401 @@ def choose(sources):
     return version, used, skipped
 
 
+# --- the whole repository: every project folder, not only the root ------------
+
+# Folders whose manifests are never the product's own version: vendored code, build
+# output, and test, example or template trees (their 1.0.0 and 0.0.0 are placeholders).
+_VENDORED = {"node_modules", "bower_components", "vendor", "third_party", "third-party", "external",
+             "site-packages", "__pycache__", "venv", "env", "dist", "build", "out", "target",
+             "coverage", "Pods"}
+_NOT_THE_PRODUCT = {"fixtures", "fixture", "__fixtures__", "testdata", "test-data", "test_data",
+                    "tests", "test", "__tests__", "spec", "specs", "e2e", "examples", "example",
+                    "samples", "sample", "templates", "template", "demo", "demos", "docs",
+                    "conformance", "benchmarks", "benchmark", "bench"}
+# Files that make a folder a project ("part"). Only some of them hold a version bump2v edits.
+_MANIFESTS = {"package.json", "pyproject.toml", "Cargo.toml", "Chart.yaml", "pubspec.yaml", "app.json",
+              "VERSION", "VERSION.txt", "version.txt", "requirements.txt", "setup.py", "go.mod",
+              "pom.xml", "build.gradle", "build.gradle.kts", "composer.json", "Gemfile"}
+_UNSUPPORTED = {"go.mod": "Go modules are versioned by their git tags; nothing to bump there",
+                "pom.xml": "Maven's version isn't read yet; add it to the config by hand",
+                "build.gradle": "Gradle's version isn't read yet; add it to the config by hand",
+                "build.gradle.kts": "Gradle's version isn't read yet; add it to the config by hand",
+                "composer.json": "composer.json isn't read yet; add it to the config by hand",
+                "Gemfile": "a Ruby gem's version isn't read yet; add it to the config by hand",
+                ".csproj": ".NET project versions aren't read yet; add them to the config by hand"}
+# package.json dependency -> label, most specific first. The first block are apps people
+# see; one of those is the natural main version of a repo with no version at its root.
+_JS_APPS = [("next", "Next.js"), ("nuxt", "Nuxt"), ("@sveltejs/kit", "SvelteKit"),
+            ("@remix-run/react", "Remix"), ("astro", "Astro"), ("@angular/core", "Angular"),
+            ("expo", "Expo"), ("react-native", "React Native"), ("electron", "Electron"),
+            ("vue", "Vue"), ("svelte", "Svelte"), ("solid-js", "Solid"), ("react", "React")]
+_JS_SERVERS = [("@nestjs/core", "NestJS"), ("express", "Express"), ("fastify", "Fastify"),
+               ("hono", "Hono"), ("koa", "Koa")]
+_PY_FRAMEWORKS = [("fastapi", "FastAPI"), ("django", "Django"), ("flask", "Flask"),
+                  ("litestar", "Litestar"), ("starlette", "Starlette"), ("streamlit", "Streamlit"),
+                  ("aiohttp", "aiohttp")]
+_RUST_FRAMEWORKS = [("tauri", "Tauri"), ("axum", "Axum"), ("actix-web", "Actix Web"), ("rocket", "Rocket")]
+_PLACEHOLDERS = {"0.0.0"}
+
+
+class Part:
+    """A project folder: its labels (output only), the version sources in it, and a note
+    when it has none bump2v can edit."""
+
+    def __init__(self, path, labels, sources, note=None, app=False):
+        self.path, self.labels, self.sources, self.note, self.app = path, labels, sources, note, app
+
+    def as_dict(self):
+        return {"path": self.path, "labels": self.labels, "files": [s.path for s in self.sources],
+                "note": self.note}
+
+
+def listed_files(root="."):
+    """The files git tracks or would track (not ignored), relative to root; without git,
+    a walk that leaves out hidden, vendored and build folders."""
+    try:
+        git = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others",
+                              "--exclude-standard"], capture_output=True)
+    except OSError:
+        git = None
+    if git is not None and git.returncode == 0:
+        return sorted({p for p in git.stdout.decode("utf-8", "replace").split("\0") if p and not p.endswith("/")})
+    found = []
+    for folder, dirs, files in os.walk(root):
+        depth = os.path.relpath(folder, root).count(os.sep)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _VENDORED and depth < 6]
+        rel = os.path.relpath(folder, root)
+        found += [f if rel == "." else f"{rel}/{f}".replace(os.sep, "/") for f in files]
+    return sorted(found)
+
+
+def _not_the_product(path):
+    """Why a file isn't the product's own version, from where it is, or None."""
+    for folder in path.split("/")[:-1]:
+        if folder.startswith("."):
+            return "in a hidden folder"
+        if folder in _VENDORED:
+            return "vendored or generated code"
+        if folder.lower().strip("_") in _NOT_THE_PRODUCT:
+            return f"in a {folder} folder, not the product's own version"
+    return None
+
+
+def _json_file(path):
+    try:
+        data = json.loads(_read(path))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _toml_file(path):
+    try:
+        return tomllib.loads(_read(path))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def _python_dependencies(folder, names):
+    deps = []
+    if "pyproject.toml" in names:
+        data = _toml_file(os.path.join(folder, "pyproject.toml"))
+        deps += [d for d in data.get("project", {}).get("dependencies", []) if isinstance(d, str)]
+        deps += list(data.get("tool", {}).get("poetry", {}).get("dependencies", {}))
+    for name in sorted(names):
+        if name.startswith("requirements") and name.endswith(".txt"):
+            try:
+                deps += _read(os.path.join(folder, name)).splitlines()
+            except OSError:
+                pass
+    return {m.group(0).lower().replace("_", "-") for d in deps if (m := re.match(r"[A-Za-z0-9_.\-]+", d.strip()))}
+
+
+def _labels(folder, names):
+    """What a folder is, for people: ("React + TypeScript", is an app people see)."""
+    labels, app = [], False
+    if "package.json" in names:
+        data = _json_file(os.path.join(folder, "package.json"))
+        deps = {**data.get("devDependencies", {}), **data.get("dependencies", {})} \
+            if isinstance(data.get("dependencies", {}), dict) and isinstance(data.get("devDependencies", {}), dict) else {}
+        typescript = "typescript" in deps or "tsconfig.json" in names
+        frame = next((label for dep, label in _JS_APPS if dep in deps), None)
+        app = frame is not None
+        frame = frame or next((label for dep, label in _JS_SERVERS if dep in deps), None)
+        if frame:
+            labels.append(frame + (" + TypeScript" if typescript else ""))
+        else:
+            labels.append("TypeScript" if typescript else "Node.js")
+    if names & {"pyproject.toml", "setup.py"} or any(n.startswith("requirements") and n.endswith(".txt") for n in names):
+        deps = _python_dependencies(folder, names)
+        labels.append(next((label for dep, label in _PY_FRAMEWORKS if dep in deps), "Python"))
+    if "Cargo.toml" in names:
+        data = _toml_file(os.path.join(folder, "Cargo.toml"))
+        deps = set(data.get("dependencies", {})) | set(data.get("workspace", {}).get("dependencies", {}))
+        labels.append(next((label for dep, label in _RUST_FRAMEWORKS if dep in deps), "Rust"))
+    if "pubspec.yaml" in names:
+        try:
+            labels.append("Flutter" if re.search(r"^\s+flutter:", _read(os.path.join(folder, "pubspec.yaml")), re.M) else "Dart")
+        except OSError:
+            labels.append("Dart")
+    if "Chart.yaml" in names:
+        labels.append("Helm chart")
+    for name, label in (("go.mod", "Go"), ("pom.xml", "Java (Maven)"), ("build.gradle", "Gradle"),
+                        ("build.gradle.kts", "Gradle"), ("composer.json", "PHP"), ("Gemfile", "Ruby")):
+        if name in names:
+            labels.append(label)
+    if any(n.endswith(".csproj") for n in names):
+        labels.append(".NET")
+    return labels, app
+
+
+def _workspaces(root, listed):
+    """Folders that a declared workspace lists, by kind (js, rust, python): only those
+    count in that kind. A kind with no workspace isn't limited."""
+    members = {}
+    package = _json_file(os.path.join(root, "package.json"))
+    js = package.get("workspaces")
+    if isinstance(js, dict):
+        js = js.get("packages")
+    patterns = [p for p in js if isinstance(p, str)] if isinstance(js, list) else []
+    pnpm = os.path.join(root, "pnpm-workspace.yaml")
+    if os.path.isfile(pnpm):
+        try:
+            patterns += re.findall(r"""^\s*-\s*["']?([^"'#\s]+)""", _read(pnpm), re.MULTILINE)
+        except OSError:
+            pass
+    if patterns:
+        members["js"] = patterns
+    cargo = _toml_file(os.path.join(root, "Cargo.toml")).get("workspace", {})
+    if isinstance(cargo.get("members"), list):
+        members["rust"] = [m for m in cargo["members"] if isinstance(m, str)]
+    uv = _toml_file(os.path.join(root, "pyproject.toml")).get("tool", {}).get("uv", {}).get("workspace", {})
+    if isinstance(uv.get("members"), list):
+        members["python"] = [m for m in uv["members"] if isinstance(m, str)]
+    return members
+
+
+def _member(folder, patterns):
+    import fnmatch
+    included = [p for p in patterns if not p.startswith("!")]
+    excluded = [p[1:] for p in patterns if p.startswith("!")]
+    def hits(pattern):
+        pattern = pattern.rstrip("/").removeprefix("./")
+        return fnmatch.fnmatch(folder, pattern) or (pattern.endswith("/**") and folder.startswith(pattern[:-3]))
+    return any(hits(p) for p in included) and not any(hits(p) for p in excluded)
+
+
+_OWNERS = [(".changeset/config.json", "changesets"), ("lerna.json", "Lerna"),
+           ("release-please-config.json", "release-please"), (".release-please-manifest.json", "release-please"),
+           (".releaserc", "semantic-release"), (".releaserc.json", "semantic-release"),
+           (".releaserc.yaml", "semantic-release"), (".releaserc.yml", "semantic-release"),
+           (".releaserc.js", "semantic-release"), (".releaserc.cjs", "semantic-release"),
+           ("release.config.js", "semantic-release"), ("release.config.cjs", "semantic-release"),
+           ("release.config.mjs", "semantic-release"), (".cz.toml", "Commitizen"), (".cz.json", "Commitizen"),
+           (".cz.yaml", "Commitizen"), ("cz.json", "Commitizen")]
+
+
+def owners(root="."):
+    """Other tools that set versions in this repo: [{"tool", "file"}]."""
+    found = [{"tool": tool, "file": name} for name, tool in _OWNERS if os.path.isfile(os.path.join(root, name))]
+    if "release" in _json_file(os.path.join(root, "package.json")):
+        found.append({"tool": "semantic-release", "file": "package.json"})
+    if "commitizen" in _toml_file(os.path.join(root, "pyproject.toml")).get("tool", {}):
+        found.append({"tool": "Commitizen", "file": "pyproject.toml"})
+    seen, unique = set(), []
+    for entry in found:
+        if entry["tool"] not in seen:
+            seen.add(entry["tool"])
+            unique.append(entry)
+    return unique
+
+
+def scan(root="."):
+    """Every project folder in the repository and the version sources in it.
+
+    Returns (parts, excluded): the root part first (exactly what detect() finds there),
+    then each folder with a manifest, its sources found by the same detectors; excluded
+    lists the manifests left out, with why ({"path", "reason"}).
+    """
+    listed = listed_files(root)
+    in_git = set(listed)
+    folders = {}
+    for path in listed:
+        folder, _, name = path.rpartition("/")
+        if name in _MANIFESTS or name.endswith(".csproj"):
+            folders.setdefault(folder or ".", set())
+    for path in listed:
+        folder, _, name = path.rpartition("/")
+        if (folder or ".") in folders:
+            folders[folder or "."].add(name)
+    workspaces = _workspaces(root, listed)
+    kinds = {"package.json": "js", "Cargo.toml": "rust", "pyproject.toml": "python"}
+
+    parts, excluded, taken = [], [], set()
+    for folder in sorted(folders, key=lambda f: (f != ".", f.count("/"), f)):
+        names = folders[folder]
+        if folder != ".":
+            reason = _not_the_product(folder + "/x")
+            if reason:
+                excluded += [{"path": f"{folder}/{n}", "reason": reason} for n in sorted(names & _MANIFESTS)]
+                continue
+            kind = next((kinds[n] for n in ("package.json", "Cargo.toml", "pyproject.toml") if n in names), None)
+            if kind in workspaces and not _member(folder, workspaces[kind]):
+                excluded += [{"path": f"{folder}/{n}", "reason": "not a member of the declared workspace"}
+                             for n in sorted(names & set(kinds))]
+                continue
+        sources = []
+        # detect() changes into the folder, so it gets an absolute path.
+        for source in detect(os.path.abspath(os.path.join(root, folder)) if folder != "." else root):
+            path = source.path if folder == "." else f"{folder}/{source.path}"
+            if path in taken:
+                continue
+            reason = _not_the_product(path)
+            if reason or (folder != "." and listed and path not in in_git):
+                if reason and source.version:
+                    excluded.append({"path": path, "reason": reason})
+                continue
+            source.path = path
+            taken.add(path)
+            sources.append(source)
+        labels, app = _labels(os.path.join(root, folder), names)
+        note = None
+        if not any(s.version for s in sources):
+            unsupported = [msg for key, msg in _UNSUPPORTED.items()
+                           if key in names or (key == ".csproj" and any(n.endswith(".csproj") for n in names))]
+            note = unsupported[0] if unsupported else (
+                "no version file, so nothing to bump there" if labels else None)
+        if sources or labels:
+            parts.append(Part(folder, labels, sources, note, app))
+    return parts, excluded
+
+
+_LOCKFILES = {"package-lock.json": "npm ci accepts the old version there; npm install refreshes it",
+              "npm-shrinkwrap.json": "npm install refreshes it",
+              "Cargo.lock": "the next cargo build refreshes it; a --locked build fails until then"}
+
+
+def lockfiles(sources, root="."):
+    """Lockfiles that also record the version of a manifest in the config, as (path, what
+    to do): beside it, or for Cargo at the workspace root too. bump2v doesn't edit them yet."""
+    locks = {"package.json": ["package-lock.json", "npm-shrinkwrap.json"], "Cargo.toml": ["Cargo.lock"]}
+    found = []
+    for source in sources:
+        folder, _, name = source.path.rpartition("/")
+        for lock in locks.get(name, []):
+            for where in [folder, ""] if lock == "Cargo.lock" else [folder]:
+                path = f"{where}/{lock}" if where else lock
+                if os.path.isfile(os.path.join(root, path)) and path not in [p for p, _ in found]:
+                    found.append((path, _LOCKFILES[lock]))
+    return found
+
+
+def version_key(version):
+    """A sortable key for MAJOR.MINOR.PATCH-like versions (prereleases sort first), or None."""
+    match = re.match(r"^v?(\d+(?:\.\d+)*)(.*)$", version or "")
+    if not match:
+        return None
+    numbers = tuple(int(n) for n in match.group(1).split("."))
+    numbers += (0,) * (3 - len(numbers))
+    return numbers, 0 if match.group(2) else 1
+
+
+def newest_release_tag(root="."):
+    """The highest v<version> tag on this branch, as (tag, version), or None."""
+    try:
+        git = subprocess.run(["git", "-C", root, "tag", "--list", "v*", "--merged", "HEAD"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    versions = [(t, t[1:]) for t in git.stdout.split() if re.fullmatch(r"v\d+\.\d+\.\d+", t)] \
+        if git.returncode == 0 else []
+    return max(versions, key=lambda tv: version_key(tv[1]), default=None)
+
+
+def pick_main(parts, wanted=None, others=None):
+    """The source whose version the config takes: --main, else the root's (as before 1.14),
+    else an app people see (React, Vue, ...), then the other manifests; placeholder
+    versions (0.0.0) last, and among equals the version most parts share.
+    Returns (main, version, sources that hold it)."""
+    sources = [s for part in parts for s in part.sources if s.version]
+    if wanted:
+        wanted = wanted.replace(os.sep, "/").removeprefix("./")
+        part = next((p for p in parts + list(others or []) if any(s.path == wanted for s in p.sources)), None)
+        main = next((s for s in part.sources if s.path == wanted and s.version), None) if part else None
+        if main is None:
+            raise ValueError(wanted)
+        if part not in parts:   # one package of a separately versioned group: that package alone
+            return main, main.version, [s for s in part.sources if s.version == main.version]
+    elif not sources:
+        return None, None, []
+    elif parts and parts[0].path == "." and any(s.version for s in parts[0].sources) and (
+            # The root decides when it has a version file of its own, or is all there is;
+            # not for a file the root's patterns found deeper (app/core/appInfo.py).
+            any("/" not in s.path for s in parts[0].sources if s.version)
+            or not any(p.sources for p in parts[1:])):
+        version, used, _ = choose(parts[0].sources)
+        main = used[0]
+    else:
+        apps = {id(s) for part in parts if part.app for s in part.sources}
+        sharing = {}
+        for part in parts:
+            for version in {s.version for s in part.sources if s.version}:
+                sharing[version] = sharing.get(version, 0) + 1
+        order = {"package.json": 0, "pyproject.toml": 1, "Cargo.toml": 2, "app.json": 3,
+                 "pubspec.yaml": 4, "Chart.yaml": 5}
+        main = min(sources, key=lambda s: (s.version in _PLACEHOLDERS, id(s) not in apps, -sharing[s.version],
+                                           order.get(s.path.rpartition("/")[2], 6), s.path.count("/"), s.path))
+    return main, main.version, [s for s in sources if s.version == main.version]
+
+
+def separately_versioned(parts, root="."):
+    """Groups of packages that each keep a version of their own, which one product version
+    doesn't fit: the members of a declared workspace (2 or more), or 3 or more sibling
+    folders under one folder (servers/*, packages/*), whose versions differ.
+    Returns [{"folder", "parts", "versions"}]; their parts are left out of the config."""
+    def versions(group):
+        return sorted({s.version for p in group for s in p.sources if s.version and s.version not in _PLACEHOLDERS},
+                      key=lambda v: version_key(v) or ((0,), 0))
+    groups, taken = [], set()
+    workspaces = _workspaces(root, [])
+    kinds = {"js": "package.json", "rust": "Cargo.toml", "python": "pyproject.toml"}
+    for kind, patterns in workspaces.items():
+        members = [p for p in parts if p.path != "." and _member(p.path, patterns)
+                   and any(s.path.endswith("/" + kinds[kind]) for s in p.sources)]
+        if len(members) >= 2 and len(versions(members)) > 1:
+            groups.append({"folder": ", ".join(patterns), "parts": [p.path for p in members],
+                           "versions": versions(members)})
+            taken.update(p.path for p in members)
+    siblings = {}
+    for part in parts:
+        parent = part.path.rpartition("/")[0]
+        if parent and part.path not in taken and any(s.version for s in part.sources):
+            siblings.setdefault(parent, []).append(part)
+    for parent, members in sorted(siblings.items()):
+        if len(members) >= 3 and len(versions(members)) > 1:
+            groups.append({"folder": parent + "/*", "parts": [p.path for p in members],
+                           "versions": versions(members)})
+    return groups
+
+
+def align_file(source, version):
+    """Rewrite the version a source holds to `version`, through its own search. Keeps the
+    file's line endings and byte order mark. True when it changed the file."""
+    with open(source.path, "rb") as f:
+        raw = f.read()
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
+    old = source.search.replace("{current_version}", source.version)
+    new = source.search.replace("{current_version}", version)
+    if old not in text:
+        return False
+    text = text.replace(old, new) if source.replace_all else text.replace(old, new, 1)
+    with open(source.path, "wb") as f:
+        f.write((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
+    source.version = version
+    return True
+
+
 _UNRELEASED = re.compile(r"^##[ \t]*\[?unreleased\]?[ \t]*$", re.IGNORECASE | re.MULTILINE)
 
 
@@ -190,6 +586,34 @@ def detect_changelog(root="."):
     return None
 
 
+def file_section(source):
+    """The [bumpversion:file:...] section for a source, as lines."""
+    lines = [f"[bumpversion:file:{source.path}]"]
+    if source.search != "{current_version}":
+        lines.append(f"search = {source.search}")
+        lines.append(f"replace = {source.search.replace('{current_version}', '{new_version}')}")
+    if not source.replace_all:
+        lines.append("replace_all = False")
+    return lines
+
+
+def toml_file_entry(source):
+    """The [[tool.bumpversion.files]] entry for a source, as lines."""
+    lines = ["[[tool.bumpversion.files]]", f"filename = {_toml_string(source.path)}"]
+    if source.search != "{current_version}":
+        lines.append(f"search = {_toml_string(source.search)}")
+        lines.append(f"replace = {_toml_string(source.search.replace('{current_version}', '{new_version}'))}")
+    if not source.replace_all:
+        lines.append("replace_all = false")
+    return lines
+
+
+def _toml_string(text):
+    if "'" not in text and "\n" not in text:
+        return f"'{text}'"
+    return json.dumps(text, ensure_ascii=False)
+
+
 def render_config(version, sources, changelog=None):
     lines = [
         "[bumpversion]",
@@ -203,12 +627,7 @@ def render_config(version, sources, changelog=None):
         "",
     ]
     for source in sources:
-        lines.append(f"[bumpversion:file:{source.path}]")
-        if source.search != "{current_version}":
-            lines.append(f"search = {source.search}")
-            lines.append(f"replace = {source.search.replace('{current_version}', '{new_version}')}")
-        if not source.replace_all:
-            lines.append("replace_all = False")
+        lines += file_section(source)
         lines.append("")
     if changelog:
         lines += [f"[bumpversion:file:{changelog}]", "changelog = keepachangelog", ""]
