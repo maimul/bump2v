@@ -478,9 +478,9 @@ With `repair = True` (or `--repair` for one run), bump2v fixes three ways a rele
 |---|---|---|
 | The version commit reached the branch, its tag didn't (a push cut off, a tag rule) | Exit 7 with a warning: nothing to release | Tags that commit, pushes the tag, and reports the release (`bumped=true`) so it gets built |
 | A merge took an older config back, below a release tagged on this branch (`v1.2.0` is there, the config says 1.1.0) | Releases 1.1.1, which sorts below 1.2.0, with a warning | Releases 1.2.1 from 1.2.0 |
-| The next version's tag is on a commit that isn't on this branch (a release whose push failed) | Exit 5 | Releases the next free version (1.0.2 past a taken `v1.0.1`) and leaves the tag alone, since it may have published |
+| The next version's tag is on a commit that isn't on this branch (a release whose push failed, or another branch's release) | Exit 5 | Releases the next free version (1.0.2 past a taken `v1.0.1`) and leaves the tag alone, since it may have published |
 
-It never deletes or moves a tag, never steps past a major version, never overrides a `--new-version` you give, and realigns only to a tag whose commit has that version in this config. `plan` shows what it would do (`repaired` in `--json`). `bump2v init` writes `repair = True` in new configs; a config without it keeps the old results. Needs bump2v 1.14 or later; older versions ignore it.
+It never deletes or moves a tag, never pushes a tag without its commit, never steps past a major version, never overrides a `--new-version` you give, and realigns only to a tag whose commit has that version in this config. `plan` shows what it would do (`repaired` in `--json`). `bump2v init` writes `repair = True` in new configs; a config without it keeps the old results. Needs bump2v 1.14 or later; older versions ignore it.
 
 ---
 

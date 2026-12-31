@@ -1432,6 +1432,17 @@ class TestPullRequestMode:
         code, result = _json(monkeypatch, capsys, "patch", "--no-push")
         assert code == 0 and "mode" not in result     # --no-push: the plain bump, as before
 
+    def test_a_version_commit_not_on_the_remote_is_not_tagged(self, ci_repo, github, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        cfg = work / ".bumpversion.cfg"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("1.0.0", "1.0.1"), encoding="utf-8")
+        (work / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+        _git(work, "commit", "-q", "-am", "Bump version: 1.0.0 → 1.0.1")   # not pushed
+        code, out, err = _cli(monkeypatch, capsys, "release", "patch", "--pr", "--json")
+        assert "isn't on origin/main yet, so it isn't tagged" in err
+        assert _git(remote, "tag", "--list") == "v1.0.0"
+
     def test_plan_previews_it_and_changes_nothing(self, ci_repo, github, tmp_path, monkeypatch, capsys):
         work, remote = ci_repo
         _merged_feature(work)
@@ -1756,6 +1767,44 @@ class TestRepairOn:
         tag_object = _git(work, "rev-parse", "v1.0.1")
         code, _ = _json(monkeypatch, capsys, "release", "patch", "--sync", "--repair")
         assert code == 0 and _git(remote, "rev-parse", "v1.0.1") == tag_object
+
+    def test_an_unpushed_version_commit_goes_out_with_its_tag(self, ci_repo, monkeypatch, capsys):
+        # bump2v patch --no-push, the tag lost; then a run with repair. The tag must never
+        # reach the remote without its commit.
+        work, remote = ci_repo
+        _set_version(work, "1.0.1", "Bump version: 1.0.0 → 1.0.1")
+        code, result = _json(monkeypatch, capsys, "patch", "--repair")
+        assert code == 0 and result["repaired"][0]["action"] == "tagged"
+        assert _git(remote, "rev-parse", "main") == _git(work, "rev-parse", "HEAD")
+        assert _git(remote, "rev-parse", "v1.0.1^{commit}") == _git(work, "rev-parse", "HEAD")
+
+    def test_a_refused_branch_leaves_no_tag_anywhere(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _set_version(work, "1.0.1", "Bump version: 1.0.0 → 1.0.1")
+        _hook(remote, 'while read old new ref; do [ "$ref" = refs/heads/main ] && '
+                      '{ echo "refused main" >&2; exit 1; }; done\nexit 0\n')
+        code, result = _json(monkeypatch, capsys, "patch", "--repair")
+        assert code == 6 and result["error"]["code"] == "push_failed"
+        assert _git(remote, "tag", "--list") == "" and _git(work, "tag", "--list") == ""
+
+    @pytest.mark.parametrize("how", ["config push = False", "--no-tag"])
+    def test_push_off_or_no_tag_finish_nothing(self, ci_repo, monkeypatch, capsys, how):
+        work, remote = ci_repo
+        args = ["release", "auto", "--sync", "--repair"]
+        if how == "--no-tag":
+            args.append("--no-tag")
+        else:   # in the version commit itself, so it stays the branch tip
+            cfg = work / ".bumpversion.cfg"
+            cfg.write_text(cfg.read_text(encoding="utf-8").replace("tag = True\n", "tag = True\npush = False\n"),
+                           encoding="utf-8")
+        _set_version(work, "1.0.1", "Bump version: 1.0.0 → 1.0.1")
+        _git(work, "push", "-q")
+        code, _ = _json(monkeypatch, capsys, *args)
+        assert code == 7 and _git(remote, "tag", "--list") == ""
+
+    def test_no_tag_steps_past_nothing(self, orphan, monkeypatch, capsys):
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--no-tag", "--no-push", "--repair")
+        assert code == 0 and result["new_version"] == "1.0.1" and "repaired" not in result
 
     def test_dry_run_and_no_push_finish_nothing(self, untagged, monkeypatch, capsys):
         work, remote = untagged

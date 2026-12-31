@@ -65,6 +65,12 @@ options:
   --github-output  write version, previous_version, tag, sha, bumped and pushed
                 to $GITHUB_OUTPUT (also when there is nothing to release). With
                 `show`: version, tag_name and next_<part> (next_major, ...)
+  --pr          release through a pull request: commit the bump on
+                bump2v/release-<branch> and open one; the run after it is merged
+                tags it (also: pull_request = True in the config)
+  --repair      fix a release that went wrong: tag a version commit whose tag
+                never landed, bump from a release a merge took the config below,
+                step past a taken tag (also: repair = True in the config)
   --dry-run     change nothing; same as `plan`
   bump2v <part> --help lists every bumpversion option (--config-file,
   --allow-dirty, --no-commit, --no-tag, --new-version, ...)
@@ -888,8 +894,8 @@ def _repair_target(args, out, repair):
     name = _render_tag(settings, first, target)
     head = _git("rev-parse", "HEAD").stdout.strip()
     taken = _tag_commit(name) if name else None
-    if repair and taken and _git("merge-base", "--is-ancestor", taken, head).returncode != 0 \
-            and part != order[0]:
+    if repair and taken and "--no-tag" not in args \
+            and _git("merge-base", "--is-ancestor", taken, head).returncode != 0 and part != order[0]:
         for _ in range(_SKIP_TRIES):
             target = bumped(target)
             if target is None:
@@ -908,32 +914,50 @@ def _repair_target(args, out, repair):
 
 def _finish_release(out, args, opts, part):
     """repair: the branch tip is the version commit for current_version, but its tag never
-    reached the remote. Tag it (or push the tag this clone has) and report the release."""
-    if opts["push"] is False or "--dry-run" in args or not Git.is_usable():
+    reached the remote. Tag it (or use the tag this clone has) and push the branch and the
+    tag together, as the release would have, so the tag never lands without its commit."""
+    config = _light_config(args)
+    push = opts["push"] if opts["push"] is not None else _config_bool(config, "push", True)
+    if not push or "--dry-run" in args or "--no-tag" in args or not Git.is_usable():
         return None
     found = _merged_release(args)
     head = _git("rev-parse", "HEAD").stdout.strip()
     if not found or not found["recognized"] or found["sha"] != head:
         return None
-    remote = _default_remote()
-    if not remote:
-        return None
-    out.say(f"Repair: {found['version']} is committed, but its tag {found['tag']} never reached "
-            f"{remote}; finishing that release.")
-    released = _tag_merged_release(out, args, found, remote, "its version commit")
+    _attach_ci_branch(out)
+    target = _require_push_target(True)
+    name, version = found["tag"], found["version"]
+    out.say(f"Repair: {version} is committed, but its tag {name} never reached {target.remote}; "
+            "finishing that release.")
+    created = _make_release_tag(args, found)
+    status, reason, said = _push_branch_and_tags(out, target, [name])
+    if status != "ok":
+        if created and status != "tags_failed":
+            _git("tag", "-d", name)
+        if status == "rejected":
+            raise Failure(EXIT_PUSH_FAILED, "push_rejected",
+                          f"Couldn't finish {version}: {target.remote}/{target.branch} has commits "
+                          "this checkout doesn't, so the version commit can't be pushed with its tag.",
+                          hint="Run again with --sync (in CI, --retry 3).", retryable=True,
+                          reason="remote_ahead")
+        raise Failure(EXIT_PUSH_FAILED, "push_failed",
+                      f"Couldn't finish {version}: the push of {target.branch} and {name} failed ({said}).",
+                      hint=f"Fix what git reported, then run again, or push them: {target.command([name])}",
+                      retryable=reason == "unreachable", reason=reason)
+    out.say(f"Released {version}: pushed its version commit ({head[:7]}) with the tag {name}.")
     payload = {
-        "dry_run": False, "current_version": released["previous_version"],
-        "new_version": released["version"], "part": part, "auto": None, "files": [],
+        "dry_run": False, "current_version": found["previous_version"],
+        "new_version": version, "part": part, "auto": None, "files": [],
         "config_file": None,
-        "commit": {"enabled": True, "message": None, "sha": released["sha"]},
-        "tag": {"enabled": True, "name": released["tag"], "created": True},
+        "commit": {"enabled": True, "message": None, "sha": head},
+        "tag": {"enabled": True, "name": name, "created": created},
         "push": {"enabled": True, "pushed": True},
-        "repaired": [{"action": "tagged", "tag": released["tag"], "to": released["version"]}],
+        "repaired": [{"action": "tagged", "tag": name, "to": version}],
     }
     if opts["github_output"]:
         _write_github_output(out, {
-            "version": released["version"], "previous_version": released["previous_version"],
-            "tag": released["tag"], "sha": released["sha"], "bumped": True, "pushed": True})
+            "version": version, "previous_version": found["previous_version"],
+            "tag": name, "sha": head, "bumped": True, "pushed": True})
     return payload
 
 
@@ -2028,7 +2052,9 @@ def _warn_untagged(out, found, remote):
             f"{found['sha']} && git push {remote} refs/tags/{found['tag']}")
 
 
-def _tag_merged_release(out, args, found, remote, what="the merged release"):
+def _make_release_tag(args, found):
+    """Create the release's tag on its commit in this clone, as the version commit's own
+    tag would have been. True when this call made it."""
     name, version, previous, sha = found["tag"], found["version"], found["previous_version"], found["sha"]
     config = _light_config(args)
     existing = _git("rev-parse", "-q", "--verify", f"refs/tags/{name}^{{commit}}")
@@ -2039,27 +2065,51 @@ def _tag_merged_release(out, args, found, remote, what="the merged release"):
                           f"({sha[:7]}).",
                           hint=f"Look at it (git show {name}) and delete it if it's a leftover: "
                                f"git tag -d {name}")
-    else:
-        _ensure_ci_identity()
-        template = config.get("tag_message", _DEFAULT_MESSAGE)
-        try:
-            message = str(template).format(**{**_base_context(), "current_version": previous,
-                                              "new_version": version})
-        except (KeyError, IndexError, ValueError):
-            message = name
-        command = ["tag"] + (["--sign"] if _config_bool(config, "sign_tags") else [])
-        command += (["--message", message] if message else []) + [name, sha]
-        tagged = _git(*command)
-        if tagged.returncode != 0:
-            raise Failure(EXIT_ERROR, "git_failed", f"git tag {name} failed: {tagged.stderr.strip()}")
+        return False
+    _ensure_ci_identity()
+    template = config.get("tag_message", _DEFAULT_MESSAGE)
+    try:
+        message = str(template).format(**{**_base_context(), "current_version": previous,
+                                          "new_version": version})
+    except (KeyError, IndexError, ValueError):
+        message = name
+    command = ["tag"] + (["--sign"] if _config_bool(config, "sign_tags") else [])
+    command += (["--message", message] if message else []) + [name, sha]
+    tagged = _git(*command)
+    if tagged.returncode != 0:
+        raise Failure(EXIT_ERROR, "git_failed", f"git tag {name} failed: {tagged.stderr.strip()}")
+    return True
+
+
+def _on_remote_branch(sha, target):
+    """Whether `sha` is on the remote branch (fetched now): a tag is only pushed for a
+    commit that is, so it never lands alone."""
+    fetched = _git("fetch", "-q", target.remote,
+                   f"+refs/heads/{target.branch}:refs/remotes/{target.remote}/{target.branch}")
+    return fetched.returncode == 0 and _git(
+        "merge-base", "--is-ancestor", sha, f"refs/remotes/{target.remote}/{target.branch}").returncode == 0
+
+
+def _tag_merged_release(out, args, found, target):
+    """Pull-request mode: tag the merged release and push the tag. The merge is on the
+    remote base branch already; a commit that isn't is left untagged, with a warning."""
+    name, version, previous, sha = found["tag"], found["version"], found["previous_version"], found["sha"]
+    remote = target.remote
+    if not _on_remote_branch(sha, target):
+        out.say(f"warning: {version} is committed ({sha[:7]}) but isn't on {remote}/{target.branch} "
+                "yet, so it isn't tagged; it is tagged once the branch has it.")
+        return None
+    created = _make_release_tag(args, found)
     push, reason, said = _run_push(out, ["git", "push", remote, f"refs/tags/{name}"])
     if push.returncode != 0:
+        if created:
+            _git("tag", "-d", name)
         raise Failure(EXIT_PUSH_FAILED, "push_failed",
                       f"The release {version} is merged, but its tag {name} couldn't be pushed ({said}).",
                       hint=f"Fix what git reported (a tag rule, permissions), then run bump2v again, "
-                           f"or push it: git push {remote} refs/tags/{name}",
+                           f"or push it: git tag {name} {sha} && git push {remote} refs/tags/{name}",
                       retryable=reason == "unreachable", reason=reason)
-    out.say(f"Released {version}: tagged {what} ({sha[:7]}) as {name} and pushed it.")
+    out.say(f"Released {version}: tagged the merged release ({sha[:7]}) as {name} and pushed it.")
     return {"version": version, "previous_version": previous, "tag": name, "sha": sha}
 
 
@@ -2250,7 +2300,7 @@ def _pull_request_once(args, opts, out, sync, branch, target, attempt, done, las
     _unshallow(out, "to find the last release")
     found = _merged_release(args)
     if found and found["recognized"]:
-        done["released"] = _tag_merged_release(out, args, found, target.remote)
+        done["released"] = _tag_merged_release(out, args, found, target) or done["released"]
     elif found:
         _warn_untagged(out, found, target.remote)
     released = done["released"]
