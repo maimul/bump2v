@@ -255,7 +255,7 @@ class TestPlan:
         work, _ = repo
         code, result = _json(monkeypatch, capsys, "plan", "minor")
         assert code == 0
-        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.4"
+        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.5"
         assert (result["current_version"], result["new_version"]) == ("1.0.0", "1.1.0")
         assert result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
         assert result["tag"]["name"] == "v1.1.0"
@@ -1427,7 +1427,9 @@ class TestPullRequestMode:
         assert code == 0 and result["mode"] == "pull_request"
         assert _git(remote, "rev-parse", "main") == remote_main
         code, result = _json(monkeypatch, capsys, "patch", "--dry-run")
-        assert code == 0 and result["dry_run"]
+        assert code == 0 and result["dry_run"] and result["mode"] == "pull_request"
+        code, result = _json(monkeypatch, capsys, "patch", "--no-push")
+        assert code == 0 and "mode" not in result     # --no-push: the plain bump, as before
 
     def test_plan_previews_it_and_changes_nothing(self, ci_repo, github, tmp_path, monkeypatch, capsys):
         work, remote = ci_repo
@@ -1447,17 +1449,116 @@ class TestPullRequestMode:
         assert code == 0 and result["new_version"] == "1.1.1"
         assert result["auto"]["since"] == merged and len(result["auto"]["commits"]) == 1
 
+    def test_a_version_set_by_hand_is_not_tagged(self, ci_repo, github, monkeypatch, capsys):
+        # current_version changed in an ordinary commit and was never tagged: tagging it
+        # could start a publish of something that was never released.
+        work, remote = ci_repo
+        _merged_feature(work)
+        cfg = work / ".bumpversion.cfg"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("1.0.0", "1.0.5"), encoding="utf-8")
+        (work / "VERSION").write_text("1.0.5\n", encoding="utf-8")
+        _git(work, "commit", "-q", "-am", "chore: set the version by hand")
+        sha = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "-q")
+        code, out, err = _cli(monkeypatch, capsys, "release", "auto", "--pr", "--json")
+        assert code == 0 and json.loads(out)["released"] is None
+        assert f"git tag v1.0.5 {sha} && git push origin refs/tags/v1.0.5" in err
+        assert _git(remote, "tag", "--list") == "v1.0.0"
+
+    def test_a_rerun_with_nothing_new_leaves_the_branch(self, ci_repo, github, monkeypatch, capsys):
+        # Replacing the commit would drop approvals ("dismiss stale reviews") and restart checks.
+        work, remote = ci_repo
+        _merged_feature(work)
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T10:00:00Z")
+        assert _json(monkeypatch, capsys, "release", "auto", "--pr")[0] == 0
+        first = _git(remote, "rev-parse", "bump2v/release-main")
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T11:00:00Z")
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 0 and not result["pull_request"]["pushed"]
+        assert _git(remote, "rev-parse", "bump2v/release-main") == first
+        assert [r[0] for r in github.requests] == ["GET", "POST", "GET"]   # no PATCH either
+
+    def test_a_refused_push_leaves_the_checkout_as_it_was(self, ci_repo, github, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        head = _git(work, "rev-parse", "HEAD")
+        _hook(remote, 'echo "remote: error: GH013: Repository rule violations found for refs/heads/bump2v/release-main." >&2\n'
+                      'echo "remote: - Cannot force-push to this branch" >&2\nexit 1\n')
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 6 and result["error"]["reason"] == "protected_branch"
+        assert "Leave bump2v/release-* out of the rule" in result["error"]["hint"]
+        assert _git(work, "symbolic-ref", "--short", "HEAD") == "main"
+        assert _git(work, "rev-parse", "HEAD") == head and _git(work, "status", "--porcelain") == ""
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.0\n"
+        assert github.requests == []
+
+    def test_a_dirty_tree_is_refused(self, ci_repo, monkeypatch, capsys):
+        work, _ = ci_repo
+        (work / "VERSION").write_text("local edit\n", encoding="utf-8")
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--pr")
+        assert code == 3 and result["error"]["code"] == "dirty"
+        assert (work / "VERSION").read_text(encoding="utf-8") == "local edit\n"
+
+    def test_a_taken_tag_stops_before_anything_is_pushed(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _merged_feature(work)
+        _git(work, "push", "-q", "origin", "HEAD~1:refs/tags/v1.1.0")   # on the remote only
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 5 and result["error"]["code"] == "tag_exists"
+        assert _git(remote, "branch", "--list", "bump2v/release-main") == ""
+
+    def test_a_run_on_the_release_branch_has_nothing_to_do(self, ci_repo, monkeypatch, capsys):
+        work, _ = ci_repo
+        _git(work, "checkout", "-q", "-b", "bump2v/release-main")
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr")
+        assert code == 7 and result["error"]["code"] == "nothing_to_release"
+
+    def test_dry_run_under_the_config_previews_the_pull_request(self, ci_repo, monkeypatch, capsys):
+        work, remote = ci_repo
+        _config_line(work, "pull_request = True")
+        _git(work, "push", "-q")
+        code, out, _ = _cli(monkeypatch, capsys, "patch", "--dry-run")
+        assert code == 0 and "in a pull request into main" in out
+        code, out, _ = _cli(monkeypatch, capsys, "release", "patch", "--pr", "--dry-run")
+        assert code == 0 and "in a pull request into main" in out
+        assert _git(remote, "branch", "--list", "bump2v/release-main") == ""
+
     def test_no_push_is_a_usage_error(self, ci_repo, monkeypatch, capsys):
         code, result = _json(monkeypatch, capsys, "release", "patch", "--pr", "--no-push")
         assert code == 2 and result["error"]["code"] == "usage"
 
 
 class TestVersionCommitSubjects:
+    TEMPLATE = "Version Updated: {current_version} → {new_version} [skip ci]"
+
     @pytest.mark.parametrize("subject", [
         "Version Updated: 1.2.3 → 1.3.0 [skip ci]",
         "Version Updated: 1.2.3 → 1.3.0",
         "Version Updated: 1.2.3 → 1.3.0 (#12)",
     ])
-    def test_squash_suffix_and_skip_marker(self, subject):
-        regex = bump2v_main._template_regex("Version Updated: {current_version} → {new_version} [skip ci]")
+    def test_pull_request_mode_reads_a_merged_release(self, subject):
+        regex = bump2v_main._template_regex(self.TEMPLATE, loose=True)
         assert regex.match(bump2v_main._normalize_subject(subject))
+
+    @pytest.mark.parametrize("subject, matches", [
+        ("Version Updated: 1.2.3 → 1.3.0 [skip ci]", True),
+        ("Version Updated: 1.2.3 → 1.3.0", False),
+        ("Version Updated: 1.2.3 → 1.3.0 (#12)", False),
+    ])
+    def test_other_modes_match_as_before(self, subject, matches):
+        regex = bump2v_main._template_regex(self.TEMPLATE)
+        assert bool(regex.match(bump2v_main._normalize_subject(subject, loose=False))) is matches
+
+    def test_a_squashed_subject_still_bumps_outside_pull_request_mode(self, ci_repo, monkeypatch, capsys):
+        # As in 1.13: only the exact version commit subject stops a plain release.
+        work, remote = ci_repo
+        _config_line(work, "message = Version Updated: {current_version} → {new_version} [skip ci]")
+        _commit(work, "x.txt", "Version Updated: 0.9.0 → 1.0.0 (#12)")
+        _git(work, "push", "-q")
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--sync")
+        assert code == 0 and result["new_version"] == "1.0.1"
+
+    def test_release_subject_names_both_versions(self, repo):
+        regex = bump2v_main._release_subject([], "1.0.0", "1.1.0")
+        assert regex.match("Bump version: 1.0.0 → 1.1.0")
+        assert not regex.match("Bump version: 1.0.0 → 1.2.0")

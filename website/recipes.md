@@ -152,6 +152,10 @@ at push time. Each host has its own way to let a release job through; see
 [GitHub Actions](ci/github-actions.md#protected-branches), [GitLab](ci/gitlab.md#let-the-job-push)
 and [Bitbucket](ci/other.md#bitbucket-pipelines).
 
+Or don't push to the branch at all: `bump2v release auto --pr` proposes the release in a pull
+request (a merge request on GitLab), and the run after it is merged tags it. See
+[Release through a pull request](ci/github-actions.md#release-through-a-pull-request).
+
 `bump2v plan` makes a test push (`git push --dry-run` of the same push the release makes, which
 changes nothing on the remote) and warns when this identity may not push, the branch has no
 upstream, or the remote branch has commits this checkout doesn't. The host's branch rules are checked only at a real push, so the test push can't see them.

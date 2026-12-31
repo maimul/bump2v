@@ -186,3 +186,81 @@ jobs:
           cat "$RUNNER_TEMP/gh-args"
           test "$(sed -n 1p "$RUNNER_TEMP/gh-args")" = "release create v1.1.1 --verify-tag --generate-notes --title v1.1.1"
           test "$(sed -n 2p "$RUNNER_TEMP/gh-args")" = "$REPO"
+
+      # Pull-request mode, against the same throwaway remote: its URL is a local path, so
+      # bump2v names no host and calls no API; it pushes the release branch and says so.
+      - name: Land a feature to propose
+        shell: bash
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set -euo pipefail
+          echo feature2 > feature2.txt && git add feature2.txt && git commit -qm "feat: another feature"
+          git push -q
+
+      - id: propose
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/work
+          pull-request: "true"
+
+      - name: The release is proposed on its own branch, and main is untouched
+        shell: bash
+        env:
+          BUMPED: ${{ steps.propose.outputs.bumped }}
+          PUSHED: ${{ steps.propose.outputs.pushed }}
+          TAG: ${{ steps.propose.outputs.tag }}
+          PROPOSED: ${{ steps.propose.outputs.proposed-version }}
+        run: |
+          set -euo pipefail
+          echo "bumped=$BUMPED pushed=$PUSHED tag=$TAG proposed=$PROPOSED"
+          test "$BUMPED" = false
+          test "$PUSHED" = false
+          test "$TAG" = ""
+          test "$PROPOSED" = 1.2.0
+          cd "$RUNNER_TEMP/remote.git"
+          test "$(git log -1 --format=%s main)" = "feat: another feature"
+          test "$(git log -1 --format=%s bump2v/release-main)" = "Bump version: 1.1.1 → 1.2.0"
+          test "$(git rev-parse bump2v/release-main~1)" = "$(git rev-parse main)"
+          test -z "$(git tag --list v1.2.0)"
+
+      - name: Squash-merge the release pull request, as GitHub does
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/other"
+          git pull -q origin main
+          git fetch -q origin bump2v/release-main
+          git merge -q --squash origin/bump2v/release-main
+          git commit -qm "Bump version: 1.1.1 → 1.2.0 (#7)"
+          git push -q origin main
+
+      - id: merged
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/work
+          pull-request: "true"
+          github-release: "true"
+
+      - name: The run after the merge tagged it, and asked gh for the release
+        shell: bash
+        env:
+          VERSION: ${{ steps.merged.outputs.version }}
+          PREVIOUS: ${{ steps.merged.outputs.previous-version }}
+          TAG: ${{ steps.merged.outputs.tag }}
+          SHA: ${{ steps.merged.outputs.sha }}
+          BUMPED: ${{ steps.merged.outputs.bumped }}
+          PUSHED: ${{ steps.merged.outputs.pushed }}
+          PROPOSED: ${{ steps.merged.outputs.proposed-version }}
+        run: |
+          set -euo pipefail
+          echo "version=$VERSION previous=$PREVIOUS tag=$TAG sha=$SHA bumped=$BUMPED pushed=$PUSHED proposed=$PROPOSED"
+          test "$VERSION" = 1.2.0
+          test "$PREVIOUS" = 1.1.1
+          test "$TAG" = v1.2.0
+          test "$BUMPED" = true
+          test "$PUSHED" = true
+          test "$PROPOSED" = ""
+          cd "$RUNNER_TEMP/remote.git"
+          test "$(git rev-parse main)" = "$SHA"
+          test "$(git rev-parse 'v1.2.0^{commit}')" = "$SHA"
+          test "$(sed -n 1p "$RUNNER_TEMP/gh-args")" = "release create v1.2.0 --verify-tag --generate-notes --title v1.2.0"

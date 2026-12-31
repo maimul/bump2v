@@ -139,9 +139,13 @@ def open_github(remote_url, head, base, title, body):
     existing = _request("GET", f"{api}/repos/{repo}/pulls?{query}", token) or []
     if existing:
         pull = existing[0]
-        _request("PATCH", f"{api}/repos/{repo}/pulls/{pull['number']}", token,
-                 {"title": title, "body": body})
-        return {"url": pull.get("html_url"), "number": pull.get("number"), "created": False}
+        changed = pull.get("title") != title or (pull.get("body") or "") != body
+        if changed:
+            _request("PATCH", f"{api}/repos/{repo}/pulls/{pull['number']}", token,
+                     {"title": title, "body": body})
+        return {"url": pull.get("html_url"), "number": pull.get("number"), "created": False,
+                "updated": changed}
     pull = _request("POST", f"{api}/repos/{repo}/pulls", token,
                     {"title": title, "head": head, "base": base, "body": body})
-    return {"url": pull.get("html_url"), "number": pull.get("number"), "created": True}
+    return {"url": pull.get("html_url"), "number": pull.get("number"), "created": True,
+            "updated": False}
