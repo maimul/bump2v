@@ -101,8 +101,8 @@ runs:
         "$python" -m bump2v "${args[@]}" $BUMP2V_ARGS
         code=$?
         set -e
+        # 7: nothing to release. bump2v has said why; the step succeeds.
         if [ "$code" -eq 7 ]; then
-          echo "Nothing to release: the branch tip is already released."
           exit 0
         fi
         exit "$code"

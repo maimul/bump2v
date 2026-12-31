@@ -81,8 +81,8 @@ bump2v-release:
       awk '{ i = index($0, "="); if (i > 1 && i < length($0)) print "BUMP2V_" toupper(substr($0, 1, i - 1)) "=" substr($0, i + 1) }' \
         "$GITHUB_OUTPUT" > bump2v.env
       rm -f "$GITHUB_OUTPUT"
+      # 7: nothing to release. bump2v has said why; the job succeeds.
       if [ "$code" -eq 7 ]; then
-        echo "Nothing to release: the branch tip is already released."
         exit 0
       fi
       exit "$code"
