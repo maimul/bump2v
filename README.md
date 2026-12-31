@@ -217,33 +217,41 @@ Wrote .bumpversion.cfg for version 2.3.0 (main: frontend/package.json):
   backend/pyproject.toml         version = "{current_version}"
   backend/app/__init__.py        __version__ = "{current_version}"
 skipped tools/cli/Cargo.toml: has 1.4.0, not 2.3.0
-To bring every part to one version (the highest found) and add them: bump2v init --align
+bump2v init --align would set 2.3.0 in every part:
+  tools/cli/Cargo.toml           1.4.0 → 2.3.0
 Review it, commit it, then preview a release with: bump2v plan patch
 ```
 
 - **The main version** is the one in a version file at the root (`package.json`, `pyproject.toml`,
   `VERSION`, ...), as before. Without one, it's the app people see (React, Next.js, Vue, Svelte,
-  Angular, Expo, ...), then the other manifests. A placeholder `0.0.0` comes last, and among equals
-  the version that most parts share wins. `--main PATH` picks the file yourself.
+  Angular, Expo, ...), then the other manifests. A placeholder `0.0.0` comes last (at the root
+  too, when other parts have real versions), and among equals the version that most parts share
+  wins. `--main PATH` picks the file yourself.
 - **Parts at that version** go in the config. A part at another version is listed and left out;
   `init` warns when it's above the main version, or when a newer `v*` release is tagged on the
-  branch. `bump2v init --align` rewrites those files to the highest version found (the main one,
-  a part's, or the newest release tag's), through the same search the config uses, and adds them.
-  Run `bump2v check` afterwards.
+  branch, and shows what `--align` would change. `bump2v init --align` rewrites those files to the
+  highest version found (the main one, a part's, or the newest release tag's), through the same
+  search the config uses, and adds them. It checks every file before it writes any, and leaves out
+  a version that isn't MAJOR.MINOR.PATCH (a prerelease, `1.2.3+45`). Run `bump2v check`
+  afterwards.
 - **Left out by where they are:** anything git ignores, `node_modules` and other vendored or build
   folders, and folders for tests, fixtures, examples, templates, docs and benchmarks. In a declared
   workspace (npm, yarn or pnpm `workspaces`, Cargo `[workspace] members`, uv), only its members
   count. Every file left out is printed with the reason.
-- **Packages that each keep a version of their own** (the members of a workspace, or three or more
-  sibling folders such as `services/*`, whose versions differ) are left out of the product's
-  version. When nothing else in the repository has a version at its root, `init` stops without
-  writing anything and asks for `--main`. A config per package comes with monorepo support.
+- **Packages that each keep a version of their own** are left out of the product's version: the
+  members of a workspace, or three or more sibling folders such as `services/*`, with three or more
+  versions among them or each at a version no other one has. (`apps/a` and `apps/b` at 2.3.0 with
+  `apps/c` at 0.1.0 is one product with a part behind, which `--align` brings up.) When the
+  repository has no version at its root, `init` then stops without writing anything and asks for
+  `--main`. A config per package comes with monorepo support.
 - **Another release tool:** with changesets, Lerna, release-please, semantic-release or Commitizen
   in the repository, `init` warns that two tools would set the same versions, and `--align` changes
   nothing.
 - **A config already there** isn't changed. `init` lists the version files it doesn't cover, with
-  their versions (and `missing` in `--json` holds the section to paste); `bump2v init --align` adds
-  them to the config, in its own format (INI or TOML), at the highest version.
+  their versions (and `missing` in `--json` holds the section to paste). `bump2v init --align` adds
+  them to the config in its own format (INI or TOML, line endings kept) at its `current_version`,
+  bringing those below it up; it never raises `current_version` (a release does that), so a file
+  above it stays out, with the command to release that version first.
 - **Lockfiles** (`package-lock.json`, `Cargo.lock`) also record the version. `init` names them;
   bump2v doesn't edit them yet. `npm ci` accepts the old version in `package-lock.json`, and the
   next `cargo build` refreshes `Cargo.lock`.
@@ -497,7 +505,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 }
 ```
 
-On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`) and, when the release was tagged but the next pull request failed, `warning` (`code`, `message`, `hint`); there `push.pushed` stays false, because nothing is pushed to the base branch. 1.5 also added `repaired`, a list of what `repair` did (`action`: `tagged`, `realigned` or `skipped`, with `tag` and `to`). 1.6 added to `init`: `parts` (each folder: `path`, `labels`, `files`, `note`), `main`, `owners` (other release tools: `tool`, `file`), `separately_versioned` (`folder`, `parts`, `versions`), `lockfiles`, `missing` (version files an existing config leaves out, with the `section` to paste), and what `--align` did (`aligned`: `path`, `from`, `to`; `added`). A repository of separately versioned packages with no root version fails with the code `separately_versioned`.
+On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`) and, when the release was tagged but the next pull request failed, `warning` (`code`, `message`, `hint`); there `push.pushed` stays false, because nothing is pushed to the base branch. 1.5 also added `repaired`, a list of what `repair` did (`action`: `tagged`, `realigned` or `skipped`, with `tag` and `to`). 1.6 added to `init`: `parts` (each folder: `path`, `labels`, `files`, `note`), `main`, `owners` (other release tools: `tool`, `file`), `separately_versioned` (`folder`, `parts`, `versions`), `lockfiles`, `missing` (version files an existing config leaves out, with the `section` to paste), what `--align` would change (`align_plan`: `path`, `from`, `to`) and what it did (`aligned`, `added`). A repository of separately versioned packages with no root version fails with the code `separately_versioned`.
 
 ---
 

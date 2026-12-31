@@ -265,6 +265,12 @@ class TestWholeRepository:
         _git(polyglot, "tag", "v3.0.0")
         code, out, err = _cli(monkeypatch, capsys, "init")
         assert code == 0 and "v3.0.0 is tagged on this branch, above 2.3.0" in err
+        assert "bump2v init --align would set 3.0.0 in every part (v3.0.0 is tagged on this branch):" in err
+        assert "  tools/cli/Cargo.toml           2.3.0 → 3.0.0" in err
+        # An existing config's current_version is never raised: that's a release's job.
+        code, result = _init(monkeypatch, capsys, "--align")
+        assert code == 0 and result["current_version"] == "2.3.0" and result["aligned"] == []
+        (polyglot / ".bumpversion.cfg").unlink()
         code, result = _init(monkeypatch, capsys, "--align")
         assert code == 0 and result["current_version"] == "3.0.0"
         assert (polyglot / "tools/cli/Cargo.toml").read_text(encoding="utf-8") == CARGO % ("3.0.0", "2.3.0")
@@ -300,7 +306,7 @@ class TestWholeRepository:
         # Like a folder of separately released services: npm's default 1.0.0 in most of
         # them doesn't make them one product.
         _write(polyglot, {"servers/a/package.json": '{"version": "1.0.0"}\n',
-                          "servers/b/package.json": '{"version": "1.0.0"}\n',
+                          "servers/b/package.json": '{"version": "1.1.0"}\n',
                           "servers/c/package.json": '{"version": "2.0.0"}\n'})
         _write(polyglot, {"servers/a/helper/package.json": '{"version": "2.3.0"}\n'})
         code, result = _init(monkeypatch, capsys)
@@ -371,3 +377,95 @@ class TestWholeRepository:
         _write(tmp_path, {"requirements.txt": "fastapi\n", "app/core/appInfo.py": '__version__ = "1.2.0"\n'})
         code, result = _init(monkeypatch, capsys)
         assert code == 0 and result["main"] == "app/core/appInfo.py" and result["current_version"] == "1.2.0"
+
+    def test_one_part_behind_its_siblings_is_still_a_part(self, polyglot, monkeypatch, capsys):
+        # apps/a and apps/b share 2.3.0 and apps/c is behind: one product, and --align brings
+        # apps/c up. Versions alone can't tell this from separate packages that happen to share
+        # npm's 1.0.0, so a group needs 3 versions, or each member at one of its own, to be apart.
+        _write(polyglot, {"apps/a/package.json": '{"version": "2.3.0"}\n',
+                          "apps/b/package.json": '{"version": "2.3.0"}\n',
+                          "apps/c/package.json": '{"version": "0.1.0"}\n'})
+        code, result = _init(monkeypatch, capsys)
+        assert code == 0 and result["separately_versioned"] == []
+        assert {"path": "apps/c/package.json", "from": "0.1.0", "to": "2.3.0"} in result["align_plan"]
+        (polyglot / ".bumpversion.cfg").unlink()
+        code, result = _init(monkeypatch, capsys, "--align")
+        assert code == 0 and "apps/c/package.json" in [f["path"] for f in result["files"]]
+        assert (polyglot / "apps/c/package.json").read_text(encoding="utf-8") == '{"version": "2.3.0"}\n'
+
+    def test_existing_config_align_leaves_a_file_above_it(self, polyglot, monkeypatch, capsys):
+        _write(polyglot, {".bumpversion.cfg": "[bumpversion]\ncurrent_version = 2.3.0\n\n"
+                                              "[bumpversion:file:backend/app/__init__.py]\n",
+                          "tools/cli/Cargo.toml": CARGO % ("2.5.0", "2.3.0"),
+                          "frontend/package.json": PACKAGE % "2.0.0"})
+        code, out, err = _cli(monkeypatch, capsys, "init")
+        assert code == 0 and "bump2v init --align adds 2 of them to .bumpversion.cfg at 2.3.0:" in err
+        assert "--align leaves tools/cli/Cargo.toml as it is: has 2.5.0, above 2.3.0: release 2.5.0 first" in err
+        code, result = _init(monkeypatch, capsys, "--align")
+        assert code == 0 and result["current_version"] == "2.3.0"
+        assert sorted(a["path"] for a in result["added"]) == ["backend/pyproject.toml", "frontend/package.json"]
+        assert (polyglot / "frontend/package.json").read_text(encoding="utf-8") == PACKAGE % "2.3.0"
+        assert (polyglot / "tools/cli/Cargo.toml").read_text(encoding="utf-8") == CARGO % ("2.5.0", "2.3.0")
+        assert _cli(monkeypatch, capsys, "check")[0] == 0
+
+    def test_a_config_that_cant_take_entries_changes_nothing(self, polyglot, monkeypatch, capsys):
+        config = ('[tool.bumpversion]\ncurrent_version = "2.3.0"\n'
+                  'files = [{filename = "backend/app/__init__.py"}]\n')
+        _write(polyglot, {".bumpversion.toml": config, "frontend/package.json": PACKAGE % "2.0.0"})
+        code, result = _init(monkeypatch, capsys, "--align")
+        assert code == 1 and result["error"]["code"] == "config_not_updated"
+        assert (polyglot / ".bumpversion.toml").read_text(encoding="utf-8") == config
+        assert (polyglot / "frontend/package.json").read_text(encoding="utf-8") == PACKAGE % "2.0.0"
+
+    def test_an_existing_config_keeps_its_line_endings_and_bom(self, polyglot, monkeypatch, capsys):
+        config = b"\xef\xbb\xbf[bumpversion]\r\ncurrent_version = 2.3.0\r\n\r\n[bumpversion:file:backend/app/__init__.py]\r\n"
+        (polyglot / ".bumpversion.cfg").write_bytes(config)
+        assert _init(monkeypatch, capsys, "--align")[0] == 0
+        written = (polyglot / ".bumpversion.cfg").read_bytes()
+        assert written.startswith(config) and b"\n" not in written.replace(b"\r\n", b"")
+        assert _cli(monkeypatch, capsys, "check")[0] == 0
+
+    def test_a_version_align_cant_compare_is_left_as_it_is(self, polyglot, monkeypatch, capsys):
+        _write(polyglot, {"tools/cli/Cargo.toml": CARGO % ("2.4.0-beta.1", "2.3.0")})
+        code, result = _init(monkeypatch, capsys, "--align")
+        assert code == 0 and result["current_version"] == "2.3.0"
+        notes = {s["path"]: s["note"] for s in result["skipped"]}
+        assert notes["tools/cli/Cargo.toml"] == "has 2.4.0-beta.1, which isn't MAJOR.MINOR.PATCH"
+        assert "2.4.0-beta.1" in (polyglot / "tools/cli/Cargo.toml").read_text(encoding="utf-8")
+
+    def test_align_refuses_a_main_version_it_cant_compare(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("BUMP2V_CONFIG", raising=False)
+        _write(tmp_path, {"VERSION": "2024.1\n", "app/package.json": '{"version": "1.0.0"}\n'})
+        code, result = _init(monkeypatch, capsys, "--align")
+        assert code == 2 and result["error"]["code"] == "align_refused"
+        assert not (tmp_path / ".bumpversion.cfg").exists()
+
+    def test_a_placeholder_root_doesnt_outrank_real_versions(self, polyglot, monkeypatch, capsys):
+        _write(polyglot, {"package.json": '{"name": "monorepo", "version": "0.0.0", "private": true}\n'})
+        code, result = _init(monkeypatch, capsys)
+        assert code == 0 and result["current_version"] == "2.3.0" and result["main"] == "frontend/package.json"
+
+    def test_a_file_that_isnt_utf8_or_a_table_isnt_a_traceback(self, polyglot, monkeypatch, capsys):
+        (polyglot / "worker").mkdir()
+        (polyglot / "worker/requirements.txt").write_bytes("fastapi\r\n".encode("utf-16"))
+        (polyglot / "worker/pyproject.toml").write_text('project = 1\ntool = "x"\n', encoding="utf-8")
+        (polyglot / "native").mkdir()
+        (polyglot / "native/Cargo.toml").write_text('workspace = 1\ndependencies = 2\n', encoding="utf-8")
+        (polyglot / "native/VERSION").write_bytes("2.3.0".encode("utf-16"))
+        code, result = _init(monkeypatch, capsys)
+        assert code == 0 and result["current_version"] == "2.3.0"
+
+
+@pytest.mark.parametrize("package", ["build", "docs", "coverage", "target", "templates", "examples"])
+def test_a_package_named_like_a_skipped_folder_keeps_its_version(tmp_path, monkeypatch, capsys, package):
+    # 1.13 found these; leaving them out would leave __version__ behind the manifest.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BUMP2V_CONFIG", raising=False)
+    _write(tmp_path, {"pyproject.toml": f'[project]\nname = "{package}"\nversion = "1.2.0"\n',
+                      f"src/{package}/__init__.py": '__version__ = "1.2.0"\n',
+                      f"{package}/__init__.py": '__version__ = "1.2.0"\n'})
+    expected = setup.render_config(*setup.choose(setup.detect(str(tmp_path)))[:2])
+    assert f"[bumpversion:file:src/{package}/__init__.py]" in expected
+    assert _init(monkeypatch, capsys)[0] == 0
+    assert (tmp_path / ".bumpversion.cfg").read_text(encoding="utf-8") == expected

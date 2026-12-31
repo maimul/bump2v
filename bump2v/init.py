@@ -70,13 +70,16 @@ def _from_toml(path, tables):
     try:
         text = _read(path)
         data = tomllib.loads(text)
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError):   # ValueError: not UTF-8, or not TOML
         return None
     for dotted in tables:
         table = data
         for key in dotted.split("."):
             table = table.get(key, {}) if isinstance(table, dict) else {}
-        if "version" in table.get("dynamic", []):
+        if not isinstance(table, dict):
+            continue
+        dynamic = table.get("dynamic", [])
+        if isinstance(dynamic, list) and "version" in dynamic:
             return Source(path, None, None, note="version is dynamic (set from git tags); not edited")
         version = table.get("version")
         if isinstance(version, str):
@@ -90,7 +93,7 @@ def _from_toml(path, tables):
 def _from_yaml(path):
     try:
         match = _YAML_VERSION.search(_read(path))
-    except OSError:
+    except (OSError, ValueError):
         return None
     if not match:
         return None
@@ -101,7 +104,7 @@ def _from_yaml(path):
 def _from_dunder(path):
     try:
         match = _DUNDER_VERSION.search(_read(path))
-    except OSError:
+    except (OSError, ValueError):
         return None
     if not match:
         return None
@@ -111,7 +114,7 @@ def _from_dunder(path):
 def _from_plain(path):
     try:
         text = _read(path).strip()
-    except OSError:
+    except (OSError, ValueError):
         return None
     if "\n" in text or not re.match(r"^\d+(\.\d+)*([\-+.][\w.\-+]*)?$", text):
         return None
@@ -264,21 +267,30 @@ def _json_file(path):
 def _toml_file(path):
     try:
         return tomllib.loads(_read(path))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError):
         return {}
+
+
+def _dig(data, *keys):
+    """data[k1][k2]..., or {} where a level is missing or isn't a table."""
+    for key in keys:
+        data = data.get(key, {}) if isinstance(data, dict) else {}
+    return data if isinstance(data, (dict, list, str)) else {}
 
 
 def _python_dependencies(folder, names):
     deps = []
     if "pyproject.toml" in names:
         data = _toml_file(os.path.join(folder, "pyproject.toml"))
-        deps += [d for d in data.get("project", {}).get("dependencies", []) if isinstance(d, str)]
-        deps += list(data.get("tool", {}).get("poetry", {}).get("dependencies", {}))
+        project = _dig(data, "project", "dependencies")
+        deps += [d for d in project if isinstance(d, str)] if isinstance(project, list) else []
+        poetry = _dig(data, "tool", "poetry", "dependencies")
+        deps += list(poetry) if isinstance(poetry, dict) else []
     for name in sorted(names):
         if name.startswith("requirements") and name.endswith(".txt"):
             try:
                 deps += _read(os.path.join(folder, name)).splitlines()
-            except OSError:
+            except (OSError, ValueError):
                 pass
     return {m.group(0).lower().replace("_", "-") for d in deps if (m := re.match(r"[A-Za-z0-9_.\-]+", d.strip()))}
 
@@ -288,8 +300,10 @@ def _labels(folder, names):
     labels, app = [], False
     if "package.json" in names:
         data = _json_file(os.path.join(folder, "package.json"))
-        deps = {**data.get("devDependencies", {}), **data.get("dependencies", {})} \
-            if isinstance(data.get("dependencies", {}), dict) and isinstance(data.get("devDependencies", {}), dict) else {}
+        deps = {}
+        for key in ("devDependencies", "dependencies"):
+            if isinstance(data.get(key), dict):
+                deps.update(data[key])
         typescript = "typescript" in deps or "tsconfig.json" in names
         frame = next((label for dep, label in _JS_APPS if dep in deps), None)
         app = frame is not None
@@ -303,12 +317,13 @@ def _labels(folder, names):
         labels.append(next((label for dep, label in _PY_FRAMEWORKS if dep in deps), "Python"))
     if "Cargo.toml" in names:
         data = _toml_file(os.path.join(folder, "Cargo.toml"))
-        deps = set(data.get("dependencies", {})) | set(data.get("workspace", {}).get("dependencies", {}))
+        deps = {d for table in (_dig(data, "dependencies"), _dig(data, "workspace", "dependencies"))
+                if isinstance(table, dict) for d in table}
         labels.append(next((label for dep, label in _RUST_FRAMEWORKS if dep in deps), "Rust"))
     if "pubspec.yaml" in names:
         try:
             labels.append("Flutter" if re.search(r"^\s+flutter:", _read(os.path.join(folder, "pubspec.yaml")), re.M) else "Dart")
-        except OSError:
+        except (OSError, ValueError):
             labels.append("Dart")
     if "Chart.yaml" in names:
         labels.append("Helm chart")
@@ -334,16 +349,16 @@ def _workspaces(root, listed):
     if os.path.isfile(pnpm):
         try:
             patterns += re.findall(r"""^\s*-\s*["']?([^"'#\s]+)""", _read(pnpm), re.MULTILINE)
-        except OSError:
+        except (OSError, ValueError):
             pass
     if patterns:
         members["js"] = patterns
-    cargo = _toml_file(os.path.join(root, "Cargo.toml")).get("workspace", {})
-    if isinstance(cargo.get("members"), list):
-        members["rust"] = [m for m in cargo["members"] if isinstance(m, str)]
-    uv = _toml_file(os.path.join(root, "pyproject.toml")).get("tool", {}).get("uv", {}).get("workspace", {})
-    if isinstance(uv.get("members"), list):
-        members["python"] = [m for m in uv["members"] if isinstance(m, str)]
+    cargo = _dig(_toml_file(os.path.join(root, "Cargo.toml")), "workspace", "members")
+    if isinstance(cargo, list):
+        members["rust"] = [m for m in cargo if isinstance(m, str)]
+    uv = _dig(_toml_file(os.path.join(root, "pyproject.toml")), "tool", "uv", "workspace", "members")
+    if isinstance(uv, list):
+        members["python"] = [m for m in uv if isinstance(m, str)]
     return members
 
 
@@ -372,7 +387,7 @@ def owners(root="."):
     found = [{"tool": tool, "file": name} for name, tool in _OWNERS if os.path.isfile(os.path.join(root, name))]
     if "release" in _json_file(os.path.join(root, "package.json")):
         found.append({"tool": "semantic-release", "file": "package.json"})
-    if "commitizen" in _toml_file(os.path.join(root, "pyproject.toml")).get("tool", {}):
+    if _dig(_toml_file(os.path.join(root, "pyproject.toml")), "tool", "commitizen"):
         found.append({"tool": "Commitizen", "file": "pyproject.toml"})
     seen, unique = set(), []
     for entry in found:
@@ -422,10 +437,9 @@ def scan(root="."):
             path = source.path if folder == "." else f"{folder}/{source.path}"
             if path in taken:
                 continue
-            reason = _not_the_product(path)
-            if reason or (folder != "." and listed and path not in in_git):
-                if reason and source.version:
-                    excluded.append({"path": path, "reason": reason})
+            # Where a folder is decides whether it's a part; the files its detectors find stay
+            # (a package named build/ or docs/ is still the project's own), unless git ignores them.
+            if folder != "." and listed and path not in in_git:
                 continue
             source.path = path
             taken.add(path)
@@ -484,6 +498,18 @@ def newest_release_tag(root="."):
     return max(versions, key=lambda tv: version_key(tv[1]), default=None)
 
 
+def _root_decides(parts):
+    """The root's version is the product's when it's all there is, or when the root has a
+    version file of its own (not one its patterns found deeper, like app/core/appInfo.py)
+    that isn't a placeholder 0.0.0 beside real versions in other parts."""
+    others = [s.version for p in parts[1:] for s in p.sources if s.version]
+    if not others:
+        return True
+    version = choose(parts[0].sources)[0]
+    own = any("/" not in s.path for s in parts[0].sources if s.version)
+    return own and (version not in _PLACEHOLDERS or all(v in _PLACEHOLDERS for v in others))
+
+
 def pick_main(parts, wanted=None, others=None):
     """The source whose version the config takes: --main, else the root's (as before 1.14),
     else an app people see (React, Vue, ...), then the other manifests; placeholder
@@ -500,11 +526,7 @@ def pick_main(parts, wanted=None, others=None):
             return main, main.version, [s for s in part.sources if s.version == main.version]
     elif not sources:
         return None, None, []
-    elif parts and parts[0].path == "." and any(s.version for s in parts[0].sources) and (
-            # The root decides when it has a version file of its own, or is all there is;
-            # not for a file the root's patterns found deeper (app/core/appInfo.py).
-            any("/" not in s.path for s in parts[0].sources if s.version)
-            or not any(p.sources for p in parts[1:])):
+    elif parts and parts[0].path == "." and any(s.version for s in parts[0].sources) and _root_decides(parts):
         version, used, _ = choose(parts[0].sources)
         main = used[0]
     else:
@@ -523,18 +545,30 @@ def pick_main(parts, wanted=None, others=None):
 def separately_versioned(parts, root="."):
     """Groups of packages that each keep a version of their own, which one product version
     doesn't fit: the members of a declared workspace (2 or more), or 3 or more sibling
-    folders under one folder (servers/*, packages/*), whose versions differ.
+    folders under one folder (servers/*, packages/*), with 3 or more versions among them,
+    or each at a version no other member has. Two versions where several members share
+    one (apps/a and apps/b at 2.3.0, apps/c at 0.1.0) is one product with a part behind:
+    those stay parts, and --align can bring the one behind up.
     Returns [{"folder", "parts", "versions"}]; their parts are left out of the config."""
+    def real(part):
+        return {s.version for s in part.sources if s.version and s.version not in _PLACEHOLDERS}
+
     def versions(group):
-        return sorted({s.version for p in group for s in p.sources if s.version and s.version not in _PLACEHOLDERS},
-                      key=lambda v: version_key(v) or ((0,), 0))
+        return sorted(set().union(*(real(p) for p in group)), key=lambda v: version_key(v) or ((0,), 0))
+
+    def separate(group):
+        found = versions(group)
+        if len(found) >= 3:
+            return True
+        holders = [sum(v in real(p) for p in group) for v in found]
+        return len(found) == 2 and max(holders) == 1
     groups, taken = [], set()
     workspaces = _workspaces(root, [])
     kinds = {"js": "package.json", "rust": "Cargo.toml", "python": "pyproject.toml"}
     for kind, patterns in workspaces.items():
         members = [p for p in parts if p.path != "." and _member(p.path, patterns)
                    and any(s.path.endswith("/" + kinds[kind]) for s in p.sources)]
-        if len(members) >= 2 and len(versions(members)) > 1:
+        if len(members) >= 2 and separate(members):
             groups.append({"folder": ", ".join(patterns), "parts": [p.path for p in members],
                            "versions": versions(members)})
             taken.update(p.path for p in members)
@@ -544,10 +578,37 @@ def separately_versioned(parts, root="."):
         if parent and part.path not in taken and any(s.version for s in part.sources):
             siblings.setdefault(parent, []).append(part)
     for parent, members in sorted(siblings.items()):
-        if len(members) >= 3 and len(versions(members)) > 1:
+        if len(members) >= 3 and separate(members):
             groups.append({"folder": parent + "/*", "parts": [p.path for p in members],
                            "versions": versions(members)})
     return groups
+
+
+def align_plan(sources, target):
+    """What --align would do to bring sources to target: ([(source, from)], [(source, why
+    it's left as it is)]). Checked before anything is written: the version is
+    MAJOR.MINOR.PATCH, not above target, and its search text is in the file."""
+    change, leave = [], []
+    for source in sources:
+        if not source.version:
+            continue
+        if not SEMVER.match(source.version):
+            leave.append((source, f"has {source.version}, which isn't MAJOR.MINOR.PATCH"))
+        elif version_key(source.version) > version_key(target):
+            leave.append((source, f"has {source.version}, above {target}: release {source.version} first "
+                                  f"(bump2v --new-version {source.version}), then run init --align again"))
+        elif source.version == target:
+            change.append((source, source.version))
+        else:
+            try:
+                text = _read(source.path)
+            except (OSError, ValueError):
+                text = ""
+            if source.search.replace("{current_version}", source.version) not in text:
+                leave.append((source, "its version isn't where the search looks"))
+            else:
+                change.append((source, source.version))
+    return change, leave
 
 
 def align_file(source, version):
