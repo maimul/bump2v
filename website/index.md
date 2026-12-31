@@ -56,7 +56,7 @@ there's a [GitHub Action](ci/github-actions.md), [GitLab templates](ci/gitlab.md
 ## Start
 
 ```sh
-bump2v init                 # finds your version (package.json, pyproject.toml, Cargo.toml, ...)
+bump2v init                 # finds your version in every folder (package.json, pyproject.toml, ...)
                             # and writes .bumpversion.cfg; review it
 git add .bumpversion.cfg
 git commit -m "chore: version with bump2v"
