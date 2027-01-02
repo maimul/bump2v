@@ -121,6 +121,17 @@ If your config defines a part named `release`, `bump2v release` on its own still
 
 Scopes count (`feat(auth):` is `feat`), and the highest level across all the commits wins. For a merge commit (`Merge pull request #12 from …`), the PR title on the first line of its body is what counts, so `feat: …` PR titles work even when the commits inside aren't conventional. With no earlier release it bumps patch. With nothing new since the last release it stops with exit code 7. In a shallow clone that hides the last release, bump2v first fetches the rest of the history (`fetch-depth: 0` in GitHub Actions saves that step); if it can't, it stops with exit code 1 instead of guessing.
 
+**Commits your pipeline makes for itself** (say it commits the digest of the image it built, `ci: store the image digest [skip ci]`) are still commits, so the next run, or a re-run, would release a patch for them. List them in `ignore_commits`, one regular expression per line, and `auto` leaves them out:
+
+```ini
+[bumpversion]
+ignore_commits =
+    ^ci: store the image digest
+    ^chore\(deps\): pin digests
+```
+
+Each pattern is searched for in a commit's subject, and in a merge commit's pull request title; GitHub's squash-merge suffix (` (#12)`) is dropped first, so a pattern may end in `$`. In TOML it's a list (`ignore_commits = ['^ci: store the image digest']`). The report and `--json` (`auto.ignored`) list what was left out, so a broad pattern can't hide a change quietly. When every new commit is left out, it stops with exit code 7 (nothing to release), and its `--json` error lists them in `ignored`. It's off unless you set it. bump2v 1.14 and older don't know the key and count those commits, so pin 1.15 or later.
+
 ---
 
 ## Setup by project type
@@ -492,7 +503,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 
 ```json
 {
-  "format_version": "1.6",
+  "format_version": "1.7",
   "command": "plan",
   "ok": true,
   "current_version": "1.2.3",
@@ -505,7 +516,7 @@ With `--json`, stdout carries one object (abbreviated here) and messages stay on
 }
 ```
 
-On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`) and, when the release was tagged but the next pull request failed, `warning` (`code`, `message`, `hint`); there `push.pushed` stays false, because nothing is pushed to the base branch. 1.5 also added `repaired`, a list of what `repair` did (`action`: `tagged`, `realigned` or `skipped`, with `tag` and `to`). 1.6 added to `init`: `parts` (each folder: `path`, `labels`, `files`, `note`), `main`, `owners` (other release tools: `tool`, `file`), `separately_versioned` (`folder`, `parts`, `versions`), `lockfiles`, `missing` (version files an existing config leaves out, with the `section` to paste), what `--align` would change (`align_plan`: `path`, `from`, `to`) and what it did (`aligned`, `added`). A repository of separately versioned packages with no root version fails with the code `separately_versioned`.
+On failure: `"ok": false`, `"exit_code"`, and `"error": {"code", "message", "hint", "retryable"}`. A failed push also has `"reason"`: `protected_branch`, `unsigned_commits`, `permission_denied`, `unreachable`, `remote_ahead`, `tag_exists` or `tag_not_pushed`. `format_version` changes minor for added fields and major for removed or renamed ones. 1.3 added `shallow`, `compared_to` and `version_behind` to `check`, and the `version` result of `--version --json`. 1.4 added `error.reason`, and `has` (the version a drifted file holds instead) to `check`'s `files`. 1.5 added, in pull-request mode, `mode` (`"pull_request"`), `pull_request` (`branch`, `base`, `version`, `sha`, `pushed`, `url`, `number`, `created`, `host`) `released` (the merged release this run tagged: `tag`, `version`, `previous_version`, `sha`) and, when the release was tagged but the next pull request failed, `warning` (`code`, `message`, `hint`); there `push.pushed` stays false, because nothing is pushed to the base branch. 1.5 also added `repaired`, a list of what `repair` did (`action`: `tagged`, `realigned` or `skipped`, with `tag` and `to`). 1.6 added to `init`: `parts` (each folder: `path`, `labels`, `files`, `note`), `main`, `owners` (other release tools: `tool`, `file`), `separately_versioned` (`folder`, `parts`, `versions`), `lockfiles`, `missing` (version files an existing config leaves out, with the `section` to paste), what `--align` would change (`align_plan`: `path`, `from`, `to`) and what it did (`aligned`, `added`). A repository of separately versioned packages with no root version fails with the code `separately_versioned`. 1.7 added `ignored` to `auto` (the subjects `ignore_commits` left out), and to the `nothing_to_release` error when it left out every new commit.
 
 ---
 
@@ -648,6 +659,7 @@ extra_files =
 push = True                   # False: commit and tag, but don't push
 pull_request = False          # True: release through a pull request (as --pr)
 repair = False                # True: fix a release that went wrong (as --repair)
+ignore_commits =              # regexes, one per line: commits `auto` leaves out
 replace_all = True            # False: bump only the first match in each file
 allow_dirty = False
 
