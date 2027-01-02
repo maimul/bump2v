@@ -13,7 +13,7 @@ import sys
 import time
 import tomllib
 
-from bump2v import __version__
+from bump2v import __version__, summary
 from bump2v.bumpversion import cli as core
 from bump2v.bumpversion.exceptions import (
     CommitFailedException,
@@ -75,6 +75,8 @@ options:
   --repair      fix a release that went wrong: tag a version commit whose tag
                 never landed, bump from a release a merge took the config below,
                 step past a taken tag (also: repair = True in the config)
+  --summary     write a release card (the version and why, tag, commit, files, push; or
+                why it stopped) to $GITHUB_STEP_SUMMARY. With release, bump and plan
   --dry-run     change nothing; same as `plan`
   bump2v <part> --help lists every bumpversion option (--config-file,
   --allow-dirty, --no-commit, --no-tag, --new-version, ...)
@@ -383,13 +385,14 @@ _OWN_FLAGS = {
     "--github-output": ("github_output", True),
     "--pr": ("pr", True),
     "--repair": ("repair", True),
+    "--summary": ("summary", True),
 }
 
 
 def _own_flags(argv):
     """Take bump2v's own flags out of argv; the rest goes to the bumpversion core."""
     opts = {"json": False, "push": None, "sync": False, "github_output": False, "retry": 0,
-            "compare_to": [], "pr": False, "repair": False}
+            "compare_to": [], "pr": False, "repair": False, "summary": False}
     rest = []
     argv = list(argv)
     while argv:
@@ -2718,6 +2721,18 @@ def _pull_request_outputs(out, opts, released, pull, args):
     })
 
 
+def _release_card(opts, out, command, payload=None, failure=None):
+    """--summary: the run's release card, in the job summary. Only for the commands that release."""
+    if not opts["summary"] or command not in ("bump", "release", "plan"):
+        return
+    try:
+        text = summary.card(command, payload, failure)
+    except Exception as e:  # the card must never fail a release that already happened
+        out.say(f"warning: --summary: couldn't make the release card ({type(e).__name__}: {e})")
+        return
+    summary.write(out, text)
+
+
 COMMANDS = {
     "bump": cmd_bump,
     "release": cmd_bump,
@@ -2755,6 +2770,7 @@ def main(argv=None):
         payload = COMMANDS[command](args, opts, out)
     except Failure as failure:
         out.failure(command, failure)
+        _release_card(opts, out, command, failure=failure)
         sys.exit(failure.exit_code)
     except Exception as e:  # unexpected: report it in the same shape
         failure = Failure(
@@ -2765,7 +2781,9 @@ def main(argv=None):
         if not opts["json"]:
             out.say("Failed to bump the version. Please check your bump2v configuration. "
                     f"{thankyou}")
+        _release_card(opts, out, command, failure=failure)
         sys.exit(EXIT_ERROR)
+    _release_card(opts, out, command, payload)
     out.result(command, payload)
 
 

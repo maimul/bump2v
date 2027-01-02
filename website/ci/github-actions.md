@@ -49,6 +49,9 @@ jobs:
 - **A tip that's already released.** When the branch tip is a version commit, the step succeeds
   with `bumped=false` and the current version, so later steps still have a version.
 - **Orphan tags.** The branch and the tag are pushed together or not at all.
+- **A release card** on the run's summary page: the version and why, the tag, the commit, the
+  files and the push; or, when the run stops, why and what to do. `summary: "false"` leaves it
+  out.
 
 | Input | Default | |
 |---|---|---|
@@ -60,6 +63,7 @@ jobs:
 | `github-release` | `false` | `true` creates a GitHub Release for the new tag after the push, with GitHub's generated notes |
 | `pull-request` | `false` | `true` releases through a pull request, for a branch nobody may push to ([below](#release-through-a-pull-request)) |
 | `token` | `github.token` | The token that opens the release pull request (pull-request mode only) |
+| `summary` | `true` | `false` leaves the release card out of the job summary |
 
 | Output | |
 |---|---|
