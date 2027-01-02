@@ -51,6 +51,9 @@ replace = __version__ = "{new_version}"
 `replace_all = False` bumps only the first `version = "..."`, which is the project's own in a
 usual `pyproject.toml`, and leaves any later table alone. If `pyproject.toml` has `dynamic = ["version"]`, there's
 nothing to edit there: list only the file your build backend reads the version from.
+`bump2v init` finds that file when `pyproject.toml` names it (setuptools'
+`version = {file = "VERSION"}`, or Hatch's `[tool.hatch.version] path`), and takes its version
+over a `__version__ = "0.0.0"` fallback in the package.
 
 ## Rust
 

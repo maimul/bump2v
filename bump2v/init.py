@@ -34,6 +34,8 @@ class Source:
         self.search = search
         self.replace_all = replace_all
         self.note = note
+        self.reads = ()             # files a dynamic version is read from at build time
+        self.authoritative = False  # the build reads the version from this file
 
     def as_dict(self):
         return {"path": self.path, "version": self.version, "search": self.search}
@@ -80,7 +82,7 @@ def _from_toml(path, tables):
             continue
         dynamic = table.get("dynamic", [])
         if isinstance(dynamic, list) and "version" in dynamic:
-            return Source(path, None, None, note="version is dynamic (set from git tags); not edited")
+            return _dynamic_source(path, data)
         version = table.get("version")
         if isinstance(version, str):
             match = next((m for m in _TOML_VERSION.finditer(text) if m.group(2) == version), None)
@@ -88,6 +90,27 @@ def _from_toml(path, tables):
                 # Dependency pins can repeat the same string, so only bump the first match.
                 return Source(path, version, _template(match.group(0), version), replace_all=False)
     return None
+
+
+def _dynamic_source(path, data):
+    """pyproject.toml with a dynamic version: where the build reads it from."""
+    tool = data.get("tool", {}) if isinstance(data.get("tool"), dict) else {}
+    setuptools = (tool.get("setuptools") or {}).get("dynamic") or {}
+    hatch = (tool.get("hatch") or {}).get("version") or {}
+    spec = setuptools.get("version") if isinstance(setuptools, dict) else None
+    files = ()
+    if isinstance(spec, dict) and spec.get("file"):
+        files = spec["file"] if isinstance(spec["file"], list) else [spec["file"]]
+    elif isinstance(hatch, dict) and isinstance(hatch.get("path"), str):
+        files = [hatch["path"]]
+    if files and all(isinstance(f, str) for f in files):
+        source = Source(path, None, None,
+                        note=f"version is dynamic, read from {', '.join(files)}; bump2v edits that instead")
+        source.reads = tuple(f.replace("\\", "/").removeprefix("./") for f in files)
+        return source
+    if isinstance(spec, dict) and isinstance(spec.get("attr"), str):
+        return Source(path, None, None, note=f"version is dynamic, read from {spec['attr']}; not edited")
+    return Source(path, None, None, note="version is dynamic (set from git tags); not edited")
 
 
 def _from_yaml(path):
@@ -140,7 +163,14 @@ def detect(root="."):
         if exists("package.json"):
             add(_from_json("package.json"))
         if exists("pyproject.toml"):
-            add(_from_toml("pyproject.toml", ("project", "tool.poetry")))
+            pyproject = _from_toml("pyproject.toml", ("project", "tool.poetry"))
+            add(pyproject)
+            for name in getattr(pyproject, "reads", ()):
+                if exists(name):
+                    source = _from_plain(name) or _from_dunder(name)
+                    if source is not None:
+                        source.authoritative = True
+                        add(source)
         if exists("Cargo.toml"):
             add(_from_toml("Cargo.toml", ("package", "workspace.package")))
         for name in ("Chart.yaml", "pubspec.yaml"):
@@ -171,6 +201,9 @@ def choose(sources):
     counts = Counter(s.version for s in usable)
     best = max(counts.values())
     version = next(s.version for s in usable if counts[s.version] == best)
+    # The file the build reads the version from wins, over placeholders such as a
+    # `__version__ = "0.0.0"` fallback for when the package isn't installed.
+    version = next((s.version for s in usable if s.authoritative), version)
     used = [s for s in usable if s.version == version]
     skipped = [s for s in sources if s not in used]
     return version, used, skipped

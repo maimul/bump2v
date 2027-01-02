@@ -46,6 +46,38 @@ class TestDetect:
         (source,) = setup.detect(str(tmp_path))
         assert source.version is None and "dynamic" in source.note
 
+    def test_a_dynamic_version_read_from_a_file_points_at_that_file(self, tmp_path):
+        _write(tmp_path, {
+            "pyproject.toml": '[project]\nname = "x"\ndynamic = ["version"]\n\n'
+                              '[tool.setuptools.dynamic]\nversion = {file = "VERSION"}\n',
+            "VERSION": "0.2.0\n",
+            # a fallback for when the package isn't installed: a placeholder, not the version
+            "src/x/__init__.py": 'try:\n    __version__ = read()\nexcept OSError:\n    __version__ = "0.0.0"\n',
+        })
+        sources = setup.detect(str(tmp_path))
+        by_path = {s.path: s for s in sources}
+        assert "read from VERSION" in by_path["pyproject.toml"].note
+        assert by_path["VERSION"].authoritative
+        version, used, skipped = setup.choose(sources)
+        assert version == "0.2.0" and [s.path for s in used] == ["VERSION"]
+        assert "src/x/__init__.py" in [s.path for s in skipped]
+
+    def test_a_dynamic_version_from_an_attribute_or_git_is_only_noted(self, tmp_path):
+        _write(tmp_path, {"pyproject.toml": '[project]\nname = "x"\ndynamic = ["version"]\n\n'
+                                            '[tool.setuptools.dynamic]\nversion = {attr = "x.__version__"}\n'})
+        (source,) = setup.detect(str(tmp_path))
+        assert source.version is None and "x.__version__" in source.note and not source.reads
+
+    def test_hatch_version_path_is_the_file_to_edit(self, tmp_path):
+        _write(tmp_path, {
+            "pyproject.toml": '[project]\nname = "x"\ndynamic = ["version"]\n\n'
+                              '[tool.hatch.version]\npath = "src/x/__about__.py"\n',
+            "src/x/__about__.py": '__version__ = "3.1.0"\n',
+            "src/x/__init__.py": '__version__ = "0.0.0"\n',
+        })
+        version, used, _ = setup.choose(setup.detect(str(tmp_path)))
+        assert version == "3.1.0" and [s.path for s in used] == ["src/x/__about__.py"]
+
     def test_expo_app_json(self, tmp_path):
         _write(tmp_path, {"app.json": '{"expo": {"name": "a", "version": "2.0.0", "runtimeVersion": "2.0.0"}}'})
         (source,) = setup.detect(str(tmp_path))
@@ -71,6 +103,21 @@ class TestInitCommand:
         assert (tmp_path / "pyproject.toml").read_text(encoding="utf-8") == pyproject.replace(
             'version = "1.0.0"', 'version = "1.1.0"', 1)
         assert (tmp_path / "x/__init__.py").read_text(encoding="utf-8") == '__version__ = "1.1.0"\n'
+
+    def test_a_version_file_the_build_reads_is_what_gets_bumped(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("BUMP2V_CONFIG", raising=False)
+        init_py = 'try:\n    __version__ = read()\nexcept OSError:\n    __version__ = "0.0.0"\n'
+        _write(tmp_path, {
+            "pyproject.toml": '[project]\nname = "x"\ndynamic = ["version"]\n\n'
+                              '[tool.setuptools.dynamic]\nversion = {file = "VERSION"}\n',
+            "VERSION": "0.2.0\n", "src/x/__init__.py": init_py,
+        })
+        code, result = _init(monkeypatch, capsys)
+        assert code == 0 and result["created"] and result["current_version"] == "0.2.0"
+        cli.main(["patch"])
+        assert (tmp_path / "VERSION").read_text(encoding="utf-8") == "0.2.1\n"
+        assert (tmp_path / "src/x/__init__.py").read_text(encoding="utf-8") == init_py
 
     def test_existing_config_is_left_alone(self, tmp_path, monkeypatch, capsys):
         monkeypatch.chdir(tmp_path)
