@@ -1998,3 +1998,62 @@ class TestIgnoreCommits:
         code, result = _json(monkeypatch, capsys, "plan", "auto")
         assert code == 0 and result["auto"]["ignored"][0] == "ci: store the image digest (#41)"
         assert [c["subject"] for c in result["auto"]["commits"]] == ["fix: a fix (#42)"]
+
+
+class TestSummary:
+    """--summary: the release card in $GITHUB_STEP_SUMMARY, for each way a run ends."""
+
+    @staticmethod
+    def _card(tmp_path, monkeypatch):
+        path = tmp_path / "step_summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(path))
+        return path
+
+    def test_a_release_writes_the_card(self, ci_repo, tmp_path, monkeypatch, capsys):
+        card = self._card(tmp_path, monkeypatch)
+        code, result = _json(monkeypatch, capsys, "release", "patch", "--summary")
+        assert code == 0 and result["new_version"] == "1.0.1"   # --json is unchanged
+        text = card.read_text(encoding="utf-8")
+        assert text.startswith("### bump2v: released 1.0.1")
+        assert "| Tag | `v1.0.1` |" in text and "| Push | pushed |" in text
+
+    def test_nothing_to_release_writes_the_card_and_keeps_exit_7(self, ci_repo, tmp_path, monkeypatch, capsys):
+        work, _ = ci_repo
+        _git(work, "tag", "v1.0.0")
+        card = self._card(tmp_path, monkeypatch)
+        code, _, _ = _cli(monkeypatch, capsys, "release", "auto", "--summary")
+        assert code == 7 and "nothing to release" in card.read_text(encoding="utf-8")
+
+    def test_a_stop_writes_what_to_do(self, repo, tmp_path, monkeypatch, capsys):
+        work, _ = repo
+        (work / "VERSION").write_text("changed\n", encoding="utf-8")
+        card = self._card(tmp_path, monkeypatch)
+        code, _, _ = _cli(monkeypatch, capsys, "release", "patch", "--summary")
+        text = card.read_text(encoding="utf-8")
+        assert code == 3 and "stopped (`dirty_tree`, exit code 3)" in text and "What to do" in text
+
+    def test_plan_previews_the_card(self, repo, tmp_path, monkeypatch, capsys):
+        card = self._card(tmp_path, monkeypatch)
+        code, _, _ = _cli(monkeypatch, capsys, "plan", "minor", "--summary")
+        assert code == 0 and card.read_text(encoding="utf-8").startswith("### bump2v: would release 1.1.0")
+
+    def test_off_by_default_and_only_for_releases(self, repo, tmp_path, monkeypatch, capsys):
+        card = self._card(tmp_path, monkeypatch)
+        _cli(monkeypatch, capsys, "plan", "patch")
+        _cli(monkeypatch, capsys, "show", "--summary")
+        assert not card.exists()
+
+    def test_without_a_job_summary_it_only_warns(self, repo, monkeypatch, capsys):
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+        code, _, err = _cli(monkeypatch, capsys, "plan", "patch", "--summary")
+        assert code == 0 and "GITHUB_STEP_SUMMARY is not set" in err
+
+    def test_a_card_that_breaks_never_fails_the_release(self, ci_repo, tmp_path, monkeypatch, capsys):
+        card = self._card(tmp_path, monkeypatch)
+
+        def broken(*args, **kwargs):
+            raise KeyError("new_version")
+
+        monkeypatch.setattr(bump2v_main.summary, "card", broken)
+        code, _, err = _cli(monkeypatch, capsys, "release", "patch", "--summary")
+        assert code == 0 and "couldn't make the release card" in err and not card.exists()

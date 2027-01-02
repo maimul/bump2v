@@ -101,7 +101,7 @@ Checked against each tool's own docs in December 2026 (bump-my-version 1.9.1, Co
 | `bump2v init [--align] [--main PATH] [--agents]` | Write `.bumpversion.cfg` for this project: every folder with a version (a React frontend, a Python backend, a Rust tool) shares the product's version ([several parts](https://github.com/maimul/bump2v#a-repository-with-several-parts)). With a config already there, it lists the version files the config leaves out. `--align` brings the parts that disagree to the highest version and adds them; `--main` names the file that holds the product's version; `--agents` also adds release instructions for AI coding agents |
 | `bump2v --version` | Print bump2v's own version |
 
-Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`, `--pr` (release through a pull request, [below](https://github.com/maimul/bump2v#release-through-a-pull-request)), `--repair` (fix a release that went wrong, [below](https://github.com/maimul/bump2v#repair--true--fix-a-release-that-went-wrong)). For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
+Options for every command: `--json` (one JSON result on stdout), `--no-push`, `--push`, `--pr` (release through a pull request, [below](https://github.com/maimul/bump2v#release-through-a-pull-request)), `--repair` (fix a release that went wrong, [below](https://github.com/maimul/bump2v#repair--true--fix-a-release-that-went-wrong)). For CI: `--sync` (fast-forward to the remote branch tip first; exit 7 if the tip is already a version commit), `--retry N` (if another run pushed first, catch up and bump again, up to N times; implies `--sync`), `--github-output` (write `version`, `previous_version`, `tag`, `sha`, `bumped`, `pushed` to `$GITHUB_OUTPUT`), `--summary` (a release card in the job summary, [below](https://github.com/maimul/bump2v#the-release-card)). `bump2v <part> --help` lists every bumpversion option (`--config-file`, `--allow-dirty`, `--no-commit`, `--no-tag`, `--new-version`, ...).
 
 To set an exact version, skip the part: `bump2v --new-version 2.0.0` (or `bump2v plan --new-version 2.0.0` to preview). An unknown part (`bump2v pach`) stops with exit code 2 and lists the parts your config has, before anything is written.
 
@@ -329,8 +329,28 @@ What the action does for you:
 - **Outputs** `version`, `previous-version`, `tag`, `sha` (the commit to build), `bumped`, `pushed`.
 - **Runs from its own commit.** No `pip install`, nothing downloaded; pin it by SHA and that exact code runs. Needs Python 3.11+ on the runner (GitHub-hosted runners have it).
 - **Makes the GitHub Release** when you ask: `github-release: "true"` creates it for the new tag, with GitHub's generated notes.
+- **Shows a release card** in the job summary: the version and why, the tag, the commit, the files and the push; or, when it stops, why and what to do ([below](https://github.com/maimul/bump2v#the-release-card)). `summary: "false"` leaves it out.
 
-Inputs: `part` (`auto`), `push` (`true`), `retry` (`3`), `working-directory` (`.`), `args` (extra bump2v options), `github-release` (`false`), `pull-request` (`false`; [release through a pull request](https://github.com/maimul/bump2v#release-through-a-pull-request)) and `token` (the token that opens that pull request). In pull-request mode the step also outputs `pull-request` (its URL) and `proposed-version`.
+Inputs: `part` (`auto`), `push` (`true`), `retry` (`3`), `working-directory` (`.`), `args` (extra bump2v options), `github-release` (`false`), `pull-request` (`false`; [release through a pull request](https://github.com/maimul/bump2v#release-through-a-pull-request)) `token` (the token that opens that pull request) and `summary` (`true`). In pull-request mode the step also outputs `pull-request` (its URL) and `proposed-version`.
+
+### The release card
+
+On the run's summary page, each release gets a card like this one. The Action adds it (`summary: "false"` turns it off); elsewhere, `--summary` writes it to `$GITHUB_STEP_SUMMARY`, with `release`, `bump` and `plan`.
+
+> **bump2v: released 1.4.0**
+>
+> | | |
+> |---|---|
+> | Version | `1.3.2` → **`1.4.0`** |
+> | Why | minor, from 2 commits since `v1.3.2` |
+> | Tag | `v1.4.0` |
+> | Commit | `5e14d6f` |
+> | Files | `package.json`, `VERSION` |
+> | Push | pushed |
+>
+> ▸ 2 commits, 1 ignored (each with the bump it counted for)
+
+A run that releases nothing says why ("No commits since v1.4.0"), and lists what `ignore_commits` left out. A run that stops says why, with the fix (the branch rule to bypass, the permission to add). In pull-request mode the card names the tag it made and the pull request it opened. The card only reports: it never changes the exit code or the outputs, and a card that can't be written is a warning.
 
 **Two read-only steps** in the same repository change nothing:
 

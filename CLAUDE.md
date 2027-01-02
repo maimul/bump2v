@@ -12,6 +12,7 @@ bump2v/
   output.py             # Messages vs data, --json shape, exit codes
   init.py               # `bump2v init`: detect where a project keeps its version
   pullrequest.py        # `--pr`: the release pull request on GitHub (REST) or GitLab (push options)
+  summary.py            # `--summary`: the release card in the job summary ($GITHUB_STEP_SUMMARY)
   bumpversion/          # Vendored bump2version source (our fork — edit freely)
     cli.py              # Core logic: argument parsing, file replacement, git commit/tag
     vcs.py              # Git and Mercurial VCS integration
@@ -195,6 +196,7 @@ When adding a new feature or fixing a bug, add a corresponding test:
 | `bump2v/__main__.py` | `tests/test_auto.py` |
 | `bump2v/output.py` | `tests/test_output.py` |
 | `bump2v/init.py` | `tests/test_init.py` |
+| `bump2v/summary.py` | `tests/test_summary.py` (the flag itself: `TestSummary` in `tests/test_auto.py`) |
 | `bump2v/pullrequest.py` | `tests/test_pullrequest.py` (the flow itself: `TestPullRequestMode` in `tests/test_auto.py`) |
 | `Dockerfile`, `templates/*.yml` | `tests/ci/gitlab_templates.py` (needs Docker and PyYAML; CI job `container`) |
 | `bumpversion/utils.py` (file edits) | `tests/test_cli.py` |

@@ -39,6 +39,11 @@ inputs:
       opened with the default GITHUB_TOKEN start no workflow runs, so their checks don't run;
       pass a GitHub App or personal token to have them run.
     default: ${{ github.token }}
+  summary:
+    description: >-
+      "true" adds a release card to the job summary: the version and why, the tag, the commit,
+      the files and the push, or why the run stopped and what to do. "false" leaves it out.
+    default: "true"
 
 outputs:
   version:
@@ -81,6 +86,7 @@ runs:
         BUMP2V_RETRY: ${{ inputs.retry }}
         BUMP2V_ARGS: ${{ inputs.args }}
         BUMP2V_PULL_REQUEST: ${{ inputs.pull-request }}
+        BUMP2V_SUMMARY: ${{ inputs.summary }}
         # Only pull-request mode gets the token; it opens the pull request.
         BUMP2V_TOKEN: ${{ inputs.pull-request == 'true' && inputs.token || '' }}
       run: |
@@ -91,6 +97,7 @@ runs:
         }
         args=(release "$BUMP2V_PART" --sync --retry "$BUMP2V_RETRY" --github-output)
         if [ "$BUMP2V_PUSH" = "false" ]; then args+=(--no-push); fi
+        if [ "$BUMP2V_SUMMARY" = "true" ]; then args+=(--summary); fi
         if [ "$BUMP2V_PULL_REQUEST" = "true" ]; then
           args+=(--pr)
           export GITHUB_TOKEN="$BUMP2V_TOKEN"
