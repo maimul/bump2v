@@ -82,6 +82,17 @@ it (a job output, a file in the GitOps repository, Kargo's Freight) is up to you
         run: docker buildx imagetools create --tag "registry.example.com/shop/api:$TAG" "$SOURCE"
 ```
 
+If the pipeline keeps that digest in the application repository (a commit like
+`ci: store the image digest [skip ci]`), tell `auto` to leave those commits out.
+Otherwise the next run, or a re-run, releases a patch for a change that isn't one (bump2v 1.15
+or later):
+
+```ini
+[bumpversion]
+ignore_commits =
+    ^ci: store the image digest
+```
+
 ## Argo CD Image Updater
 
 Since v1.0, Image Updater is configured with an `ImageUpdater` resource rather than annotations

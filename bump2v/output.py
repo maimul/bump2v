@@ -19,7 +19,7 @@ EXIT_NOTHING_TO_RELEASE = 7
 
 # Bump this when the --json shape changes: minor for added fields, major for
 # removed or renamed ones.
-FORMAT_VERSION = "1.6"
+FORMAT_VERSION = "1.7"
 
 
 class Failure(Exception):

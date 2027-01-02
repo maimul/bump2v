@@ -151,6 +151,38 @@ def _classify_commits(messages):
 
 
 
+def _commit_subjects(message):
+    """The subjects a commit is known by: its first line and, for a merge commit, the pull
+    request title in its body."""
+    lines = message.strip().splitlines()
+    subjects = [lines[0].strip()] if lines else []
+    if subjects and _MERGE_SUBJECT.match(subjects[0]):
+        title = next((line.strip() for line in lines[1:] if line.strip()), None)
+        if title:
+            subjects.append(title)
+    return subjects
+
+
+def _ignore_patterns(config):
+    """ignore_commits: regular expressions, one per line, for commits that `auto` leaves out,
+    such as a pipeline's own record-keeping commits. Off unless the config sets it."""
+    patterns = []
+    for line in str(config.get("ignore_commits") or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            patterns.append(re.compile(line))
+        except re.error as err:
+            raise Failure(
+                EXIT_USAGE, "usage",
+                f"ignore_commits: {line!r} isn't a valid regular expression ({err}).",
+                hint="Write one regular expression per line; each is searched for in a "
+                     "commit's subject (and a merge commit's pull request title).",
+            )
+    return patterns
+
+
 def _git(*args):
     # git writes commit messages as UTF-8; decoding with the Windows codepage would turn
     # "→" in a version commit subject into mojibake that no longer matches the template.
@@ -240,9 +272,10 @@ def _detect_bump_level(args=(), out=None, since_commit=None, loose=False):
     Analyze git commits since the last release using Conventional Commits.
 
     Returns a dict: level ('major' | 'minor' | 'patch'), since (the tag or commit,
-    or None), commits (list of {subject, level}) and conventional (whether any
-    commit followed the spec). Raises Failure when there is nothing new to release,
-    or when a shallow clone hides the last release.
+    or None), commits (list of {subject, level}), conventional (whether any
+    commit followed the spec) and ignored (the subjects ignore_commits left out).
+    Raises Failure when there is nothing new to release, or when a shallow clone
+    hides the last release.
     """
     config = _light_config(list(args))
     if since_commit:  # a merged release pull request that isn't tagged yet
@@ -260,7 +293,8 @@ def _detect_bump_level(args=(), out=None, since_commit=None, loose=False):
                 hint="bump2v couldn't fetch the rest itself. Fetch the full history: "
                      "actions/checkout with fetch-depth: 0, or git fetch --unshallow --tags.",
             )
-        return {"level": "patch", "since": None, "commits": [], "conventional": False}
+        return {"level": "patch", "since": None, "commits": [], "conventional": False,
+                "ignored": []}
 
     log = _git("log", f"{since}..HEAD", "--format=%B%x00")
     if log.returncode != 0:
@@ -278,12 +312,37 @@ def _detect_bump_level(args=(), out=None, since_commit=None, loose=False):
             f"No commits since {label}. Nothing to bump.",
         )
 
+    patterns = _ignore_patterns(config)
+    ignored = []
+    if patterns:
+        kept = []
+        for message in messages:
+            subjects = _commit_subjects(message)
+            # GitHub's squash merge appends " (#12)"; a pattern ending in $ still matches.
+            candidates = subjects + [_PR_NUMBER.sub("", subject) for subject in subjects]
+            if any(p.search(subject) for p in patterns for subject in candidates):
+                ignored.append(subjects[-1])
+            else:
+                kept.append(message)
+        messages = kept
+    if not messages:
+        if out is not None:   # the report never runs, so say here what was left out
+            for subject in ignored:
+                out.say(f"  {subject}  ignored")
+        raise Failure(
+            EXIT_NOTHING_TO_RELEASE, "nothing_to_release",
+            f"Only commits that ignore_commits leaves out since {label} ({len(ignored)}). "
+            "Nothing to bump.",
+            details={"ignored": ignored},
+        )
+
     level, rows, found_conventional = _classify_commits(messages)
     return {
         "level": level,
         "since": since,
         "commits": [{"subject": subject, "level": detected} for subject, detected in rows],
         "conventional": found_conventional,
+        "ignored": ignored,
     }
 
 
@@ -299,6 +358,9 @@ def _report_auto(out, auto):
         summary = commit["subject"]
         short = (summary[:62] + "...") if len(summary) > 65 else summary
         out.say(f"  {short:<65}  {labels[commit['level']]}")
+    for subject in auto.get("ignored", []):
+        short = (subject[:62] + "...") if len(subject) > 65 else subject
+        out.say(f"  {short:<65}  ignored")
     if not auto["conventional"]:
         out.say("\nNo conventional commits found -- defaulting to patch.")
     out.say(f"\nAuto-detected: {auto['level']}\n")
@@ -2605,17 +2667,19 @@ def _pull_request_once(args, opts, out, sync, branch, target, attempt, done, las
 
 
 def _propose_next(args, opts, out, branch, target, attempt, released):
+    nothing = None
     try:
         auto = _detect_bump_level(args, out, loose=True)
     except Failure as failure:
         if failure.exit_code != EXIT_NOTHING_TO_RELEASE:
             raise
-        auto = None
+        auto, nothing = None, failure
     part = _first_positional(args)
     if auto is None:
         if not released:
             raise Failure(EXIT_NOTHING_TO_RELEASE, "nothing_to_release",
-                          "No commits since the last release, so there is nothing to propose.")
+                          "No commits since the last release, so there is nothing to propose.",
+                          details=nothing.details if nothing else None)
         payload = {"dry_run": False, "mode": "pull_request", "released": released,
                    "pull_request": None, "current_version": released["version"],
                    "new_version": None, "attempts": attempt}

@@ -525,7 +525,8 @@ def _fill_config_from_toml(config_file, config):
     for key, value in table.items():
         if key in ("files", "parts"):
             continue
-        if isinstance(value, dict) or (isinstance(value, list) and key != "serialize"):
+        # Lists: serialize, and ignore_commits (read by bump2v's `auto`, not by the core).
+        if isinstance(value, dict) or (isinstance(value, list) and key not in ("serialize", "ignore_commits")):
             logger.warning("Ignoring unsupported option %s in %s", key, config_file)
             continue
         config.set("bumpversion", key, _toml_value(value))

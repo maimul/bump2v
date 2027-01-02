@@ -256,7 +256,7 @@ class TestPlan:
         work, _ = repo
         code, result = _json(monkeypatch, capsys, "plan", "minor")
         assert code == 0
-        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.6"
+        assert result["ok"] and result["command"] == "plan" and result["format_version"] == "1.7"
         assert (result["current_version"], result["new_version"]) == ("1.0.0", "1.1.0")
         assert result["files"] == [{"path": "VERSION", "changed": True, "matches": 1}]
         assert result["tag"]["name"] == "v1.1.0"
@@ -1847,3 +1847,154 @@ class TestRepairOn:
         code, out, err = _cli(monkeypatch, capsys, "plan", "patch", "--json")
         assert code == 0 and json.loads(out)["new_version"] == "1.0.2"
         assert "Ignoring unsupported option" not in err
+
+
+class TestIgnoreCommits:
+    """ignore_commits: `auto` leaves out a pipeline's own record-keeping commits (opt-in)."""
+
+    RECORD = "ci: store the image digest sha256:0f3c [skip ci]"
+
+    @staticmethod
+    def _ignore(work, *patterns):
+        cfg = work / ".bumpversion.cfg"
+        lines = "".join(f"    {p}\n" for p in patterns)
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace(
+            "tag = True\n", f"tag = True\nignore_commits =\n{lines}"), encoding="utf-8")
+        _git(work, "commit", "-q", "-am", "chore: ignore the pipeline's own commits")
+
+    def test_off_by_default_a_record_commit_still_releases_a_patch(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1.0.0")
+        _commit(work, "promoted.txt", self.RECORD)
+        code, result = _json(monkeypatch, capsys, "plan", "auto")
+        assert code == 0 and result["new_version"] == "1.0.1"
+        assert result["auto"]["ignored"] == []
+
+    def test_matching_commits_are_left_out_and_listed(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1.0.0")
+        self._ignore(work, r"^ci: store the image digest ", r"^chore: ignore the pipeline")
+        _commit(work, "promoted.txt", self.RECORD)
+        _commit(work, "feature.txt", "feat: a feature")
+        code, out, err = _cli(monkeypatch, capsys, "plan", "auto")
+        assert code == 0
+        assert "ignored" in err and self.RECORD[:40] in err
+        code, result = _json(monkeypatch, capsys, "plan", "auto")
+        assert code == 0 and result["auto"]["level"] == "minor" and result["new_version"] == "1.1.0"
+        assert [c["subject"] for c in result["auto"]["commits"]] == ["feat: a feature"]
+        assert result["auto"]["ignored"] == [self.RECORD, "chore: ignore the pipeline's own commits"]
+
+    def test_a_merge_commit_is_matched_by_its_pull_request_title(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1.0.0")
+        self._ignore(work, r"^ci: store ", r"^chore: ignore ")
+        _git(work, "checkout", "-q", "-b", "record")
+        _commit(work, "promoted.txt", self.RECORD)
+        _git(work, "checkout", "-q", "main")
+        _git(work, "merge", "-q", "--no-ff", "record",
+             "-m", "Merge pull request #3 from o/record", "-m", self.RECORD)
+        code, result = _json(monkeypatch, capsys, "plan", "auto")
+        assert code == 7 and result["error"]["code"] == "nothing_to_release"
+        assert result["ignored"].count(self.RECORD) == 2   # the commit and the merge that brought it
+
+    def test_only_ignored_commits_is_nothing_to_release(self, ci_repo, tmp_path, monkeypatch, capsys):
+        work, _ = ci_repo
+        _json(monkeypatch, capsys, "release", "patch")
+        self._ignore(work, r"^ci: store the image digest ", r"^chore: ignore ")
+        _commit(work, "promoted.txt", self.RECORD)
+        _git(work, "push", "-q")
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--github-output")
+        assert code == 7 and result["error"]["code"] == "nothing_to_release"
+        assert "ignore_commits" in result["error"]["message"]
+        assert self.RECORD in result["ignored"]
+        outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+        assert outputs["version"] == "1.0.1" and outputs["bumped"] == "false"
+        assert _git(work, "tag", "--list") == "v1.0.1"
+
+    def test_a_bad_pattern_is_a_usage_error(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1.0.0")
+        self._ignore(work, "chore: (unclosed")
+        code, result = _json(monkeypatch, capsys, "plan", "auto")
+        assert code == 2 and result["error"]["code"] == "usage"
+        assert "ignore_commits" in result["error"]["message"] and result["error"]["hint"]
+
+    def test_toml_takes_a_list(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        (work / ".bumpversion.cfg").unlink()
+        (work / ".bumpversion.toml").write_text(
+            '[tool.bumpversion]\ncurrent_version = "1.0.0"\ncommit = true\ntag = true\n'
+            "ignore_commits = ['^ci: store the image digest ', '^chore: toml']\n\n"
+            '[[tool.bumpversion.files]]\nfilename = "VERSION"\n', encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-q", "-m", "chore: toml config")
+        _git(work, "tag", "v1.0.0")
+        _commit(work, "promoted.txt", self.RECORD)
+        _commit(work, "fix.txt", "fix: a fix")
+        code, out, err = _cli(monkeypatch, capsys, "plan", "auto", "--json")
+        result = json.loads(out)
+        assert code == 0 and result["new_version"] == "1.0.1"
+        assert result["auto"]["ignored"] == [self.RECORD]
+        assert "Ignoring unsupported option" not in err
+
+    def test_pull_request_mode_opens_nothing_for_ignored_commits(self, ci_repo, github, tmp_path,
+                                                                 monkeypatch, capsys):
+        work, _ = ci_repo
+        _git(work, "tag", "v1.0.0")
+        _git(work, "push", "-q", "--tags")
+        self._ignore(work, r"^ci: store the image digest ", r"^chore: ignore ")
+        _commit(work, "promoted.txt", self.RECORD)
+        _git(work, "push", "-q")
+        out_file = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+        code, result = _json(monkeypatch, capsys, "release", "auto", "--pr", "--sync", "--github-output")
+        assert code == 7 and github.requests == []
+        assert self.RECORD in result["ignored"]
+        assert "bumped=false" in out_file.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("form", ["cfg", "cfg-untagged", "toml"])
+    def test_a_release_skips_them_and_a_rerun_releases_nothing(self, ci_repo, monkeypatch, capsys, form):
+        work, _ = ci_repo
+        patterns = [r"^ci: store the image digest ", r"^chore: ignore "]
+        if form == "toml":
+            (work / ".bumpversion.cfg").unlink()
+            (work / ".bumpversion.toml").write_text(
+                '[tool.bumpversion]\ncurrent_version = "1.0.0"\ncommit = true\ntag = true\n'
+                f"ignore_commits = {patterns!r}\n\n"
+                '[[tool.bumpversion.files]]\nfilename = "VERSION"\n', encoding="utf-8")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-q", "-m", "chore: ignore them, in TOML")
+        else:
+            self._ignore(work, *patterns)
+            if form == "cfg-untagged":
+                cfg = work / ".bumpversion.cfg"
+                cfg.write_text(cfg.read_text(encoding="utf-8").replace("tag = True", "tag = False"),
+                               encoding="utf-8")
+                _git(work, "commit", "-q", "-am", "chore: ignore tags too")
+        code, _ = _json(monkeypatch, capsys, "release", "patch")   # the last release: 1.0.1
+        assert code == 0
+        _commit(work, "digest.txt", self.RECORD)
+        _commit(work, "fix.txt", "fix: a fix")
+        code, result = _json(monkeypatch, capsys, "release", "auto")
+        assert code == 0 and result["new_version"] == "1.0.2" and result["push"]["pushed"]
+        assert result["auto"]["ignored"] == [self.RECORD]
+        config = (work / (".bumpversion.toml" if form == "toml" else ".bumpversion.cfg")).read_text(encoding="utf-8")
+        assert all(p in config for p in patterns) and "1.0.2" in config
+        tags = _git(work, "tag", "--list")
+        _commit(work, "digest-2.txt", self.RECORD)   # the pipeline records the 1.0.2 image
+        code, result = _json(monkeypatch, capsys, "release", "auto")
+        assert code == 7 and result["error"]["code"] == "nothing_to_release"
+        assert (work / "VERSION").read_text(encoding="utf-8") == "1.0.2\n"
+        assert _git(work, "tag", "--list") == tags == ("" if form == "cfg-untagged" else "v1.0.1\nv1.0.2")
+
+    def test_a_squash_merge_suffix_doesnt_defeat_an_anchored_pattern(self, repo, monkeypatch, capsys):
+        work, _ = repo
+        _git(work, "tag", "v1.0.0")
+        self._ignore(work, r"^ci: store the image digest$", r"^chore: ignore ")
+        _commit(work, "digest.txt", "ci: store the image digest (#41)")
+        _commit(work, "fix.txt", "fix: a fix (#42)")
+        code, result = _json(monkeypatch, capsys, "plan", "auto")
+        assert code == 0 and result["auto"]["ignored"][0] == "ci: store the image digest (#41)"
+        assert [c["subject"] for c in result["auto"]["commits"]] == ["fix: a fix (#42)"]
